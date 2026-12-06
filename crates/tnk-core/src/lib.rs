@@ -13,6 +13,7 @@
 pub mod arena;
 pub mod dag;
 pub mod descent;
+pub mod effect;
 pub mod engine;
 pub mod external;
 pub mod fresh;

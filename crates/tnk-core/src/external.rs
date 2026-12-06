@@ -7,14 +7,17 @@
 //! rebuilt in the parent only after the child operation has finished.
 
 use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
 
-use crate::dag::{DagId, NaValue, NodeRepr};
+use crate::dag::{DagId, NaValue, NodeRepr, NodeTerm};
 use crate::descent::MetaCtx;
 use crate::engine::Engine;
+use crate::host::ReducerFault;
 use crate::root::RootGuard;
 use crate::smt::SmtNumber;
 use crate::sort::SortId;
-use crate::symbol::{MetaHooks, SymbolId};
+use crate::symbol::{MetaHooks, SymbolId, Theory};
 
 /// An envelope-local symbol index. It has no relationship to any engine's `SymbolId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -767,4 +770,442 @@ pub struct ExternalResponse {
     pub reply: Option<MetaEnvelope>,
     pub rewrites: u64,
     pub breakdown: ExternalRewriteBreakdown,
+}
+
+/// Engine-neutral sort descriptor that avoids depending on declaration order of maximal sorts inside
+/// synthesized `[TopA,TopB]` error-sort names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EnvelopeSort {
+    Proper(String),
+    KindOf { member: String },
+}
+
+impl fmt::Display for EnvelopeSort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Proper(name) => f.write_str(name),
+            Self::KindOf { member } => write!(f, "[kind-of:{member}]"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EnvelopeSortRef(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EnvelopeSymbolRef(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EnvelopeNodeRef(u32);
+
+#[derive(Debug, Clone)]
+struct EnvelopeSymbol {
+    name: String,
+    oo: [bool; 4],
+    iter: bool,
+    smt_number: bool,
+}
+
+#[derive(Debug, Clone)]
+enum EnvelopeNode {
+    App {
+        symbol: EnvelopeSymbolRef,
+        expected_sort: EnvelopeSortRef,
+        args: Vec<EnvelopeNodeRef>,
+    },
+    Acu {
+        symbol: EnvelopeSymbolRef,
+        expected_sort: EnvelopeSortRef,
+        args: Vec<(EnvelopeNodeRef, u32)>,
+    },
+    Iter {
+        symbol: EnvelopeSymbolRef,
+        expected_sort: EnvelopeSortRef,
+        count: String,
+        arg: EnvelopeNodeRef,
+    },
+    Str {
+        symbol: EnvelopeSymbolRef,
+        expected_sort: EnvelopeSortRef,
+        value: Vec<u8>,
+    },
+    Qid {
+        symbol: EnvelopeSymbolRef,
+        expected_sort: EnvelopeSortRef,
+        value: String,
+    },
+    Float {
+        symbol: EnvelopeSymbolRef,
+        expected_sort: EnvelopeSortRef,
+        bits: u64,
+    },
+    SmtNumber {
+        symbol: EnvelopeSymbolRef,
+        expected_sort: EnvelopeSortRef,
+        value: SmtNumber,
+    },
+}
+
+/// Errors produced when capturing or rebuilding a hook-free [`DagEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DagEnvelopeError {
+    UnsupportedVariable,
+    UnknownSort(EnvelopeSort),
+    UnresolvedOperator {
+        name: String,
+        arity: usize,
+        expected_sort: EnvelopeSort,
+    },
+    InvalidIterCount(String),
+    ReducerFault(ReducerFault),
+}
+
+impl fmt::Display for DagEnvelopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedVariable => {
+                f.write_str("DagEnvelope only transports ground terms (encountered NodeTerm::Var)")
+            }
+            Self::UnknownSort(sort) => write!(f, "target signature has no sort matching `{sort}`"),
+            Self::UnresolvedOperator {
+                name,
+                arity,
+                expected_sort,
+            } => write!(
+                f,
+                "cannot resolve operator `{name}/{arity}` for expected sort `{expected_sort}`"
+            ),
+            Self::InvalidIterCount(count) => write!(f, "invalid iter count `{count}`"),
+            Self::ReducerFault(fault) => write!(f, "{fault}"),
+        }
+    }
+}
+
+impl Error for DagEnvelopeError {}
+
+/// Hook-free, sort- and order-independent transport graph for arbitrary ground `tnk` DAGs.
+///
+/// Unlike [`MetaEnvelope`], capturing and rebuilding a [`DagEnvelope`] requires neither
+/// `META-LEVEL` `MetaHooks` nor identical declaration order / `SymbolId` / `SortId` / `DagId`
+/// integer assignments between source and destination engines.
+#[derive(Debug, Clone)]
+pub struct DagEnvelope {
+    sorts: Vec<EnvelopeSort>,
+    symbols: Vec<EnvelopeSymbol>,
+    nodes: Vec<EnvelopeNode>,
+    roots: Vec<EnvelopeNodeRef>,
+}
+
+impl DagEnvelope {
+    /// Capture one or more ground DAG roots from `engine` without requiring `META-LEVEL` hooks.
+    pub fn capture(engine: &Engine, roots: &[DagId]) -> Result<Self, DagEnvelopeError> {
+        struct Builder<'e> {
+            engine: &'e Engine,
+            sorts: Vec<EnvelopeSort>,
+            sort_map: HashMap<SortId, EnvelopeSortRef>,
+            symbols: Vec<EnvelopeSymbol>,
+            symbol_map: HashMap<SymbolId, EnvelopeSymbolRef>,
+            nodes: Vec<EnvelopeNode>,
+            node_map: HashMap<DagId, EnvelopeNodeRef>,
+        }
+
+        impl Builder<'_> {
+            fn intern_sort(&mut self, sort: SortId) -> EnvelopeSortRef {
+                if let Some(&existing) = self.sort_map.get(&sort) {
+                    return existing;
+                }
+                let sorts = self.engine.sorts();
+                let desc = if !sorts.sort(sort).is_error {
+                    EnvelopeSort::Proper(sorts.name(sort).to_string())
+                } else {
+                    let kind = sorts.kind_of(sort);
+                    let member = sorts.kind(kind).index_order[1];
+                    EnvelopeSort::KindOf {
+                        member: sorts.name(member).to_string(),
+                    }
+                };
+                let id = EnvelopeSortRef(self.sorts.len() as u32);
+                self.sorts.push(desc);
+                self.sort_map.insert(sort, id);
+                id
+            }
+
+            fn intern_symbol(&mut self, symbol: SymbolId) -> EnvelopeSymbolRef {
+                if let Some(&existing) = self.symbol_map.get(&symbol) {
+                    return existing;
+                }
+                let info = self.engine.symbol(symbol);
+                let id = EnvelopeSymbolRef(self.symbols.len() as u32);
+                self.symbols.push(EnvelopeSymbol {
+                    name: info.name().to_string(),
+                    oo: [
+                        info.oo.config,
+                        info.oo.object,
+                        info.oo.message,
+                        info.oo.portal,
+                    ],
+                    iter: info.theory() == Theory::S,
+                    smt_number: info.is_smt_number(),
+                });
+                self.symbol_map.insert(symbol, id);
+                id
+            }
+
+            fn capture_root(&mut self, root: DagId) -> Result<EnvelopeNodeRef, DagEnvelopeError> {
+                let mut stack: Vec<(DagId, bool)> = vec![(root, false)];
+                while let Some((id, expanded)) = stack.pop() {
+                    if self.node_map.contains_key(&id) {
+                        continue;
+                    }
+                    let node = self.engine.node(id);
+                    if !expanded {
+                        stack.push((id, true));
+                        match &node.term {
+                            NodeTerm::Var { .. } => {
+                                return Err(DagEnvelopeError::UnsupportedVariable);
+                            }
+                            NodeTerm::Na { .. } => {}
+                            NodeTerm::Free { args, .. }
+                            | NodeTerm::Au { args, .. }
+                            | NodeTerm::Cui { args, .. } => {
+                                for &child in args.iter().rev() {
+                                    stack.push((child, false));
+                                }
+                            }
+                            NodeTerm::Acu { args, .. } => {
+                                for &(child, _) in args.iter().rev() {
+                                    stack.push((child, false));
+                                }
+                            }
+                            NodeTerm::S { arg, .. } => stack.push((*arg, false)),
+                        }
+                        continue;
+                    }
+                    let expected_sort = self.intern_sort(node.sort());
+                    let symbol = self.intern_symbol(node.symbol());
+                    let captured = match &node.term {
+                        NodeTerm::Var { .. } => return Err(DagEnvelopeError::UnsupportedVariable),
+                        NodeTerm::Free { args, .. }
+                        | NodeTerm::Au { args, .. }
+                        | NodeTerm::Cui { args, .. } => EnvelopeNode::App {
+                            symbol,
+                            expected_sort,
+                            args: args.iter().map(|child| self.node_map[child]).collect(),
+                        },
+                        NodeTerm::Acu { args, .. } => EnvelopeNode::Acu {
+                            symbol,
+                            expected_sort,
+                            args: args
+                                .iter()
+                                .map(|(child, mult)| (self.node_map[child], *mult))
+                                .collect(),
+                        },
+                        NodeTerm::S { count, arg, .. } => EnvelopeNode::Iter {
+                            symbol,
+                            expected_sort,
+                            count: count.to_decimal(),
+                            arg: self.node_map[arg],
+                        },
+                        NodeTerm::Na { value, .. } => match value {
+                            NaValue::Str(bytes) => EnvelopeNode::Str {
+                                symbol,
+                                expected_sort,
+                                value: bytes.to_vec(),
+                            },
+                            NaValue::Qid(text) => EnvelopeNode::Qid {
+                                symbol,
+                                expected_sort,
+                                value: text.to_string(),
+                            },
+                            NaValue::Float(bits) => EnvelopeNode::Float {
+                                symbol,
+                                expected_sort,
+                                bits: *bits,
+                            },
+                            NaValue::SmtNum(num) => EnvelopeNode::SmtNumber {
+                                symbol,
+                                expected_sort,
+                                value: (**num).clone(),
+                            },
+                        },
+                    };
+                    let idx = EnvelopeNodeRef(self.nodes.len() as u32);
+                    self.nodes.push(captured);
+                    self.node_map.insert(id, idx);
+                }
+                Ok(self.node_map[&root])
+            }
+        }
+
+        let mut builder = Builder {
+            engine,
+            sorts: Vec::new(),
+            sort_map: HashMap::new(),
+            symbols: Vec::new(),
+            symbol_map: HashMap::new(),
+            nodes: Vec::new(),
+            node_map: HashMap::new(),
+        };
+        let captured_roots = roots
+            .iter()
+            .map(|&root| builder.capture_root(root))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            sorts: builder.sorts,
+            symbols: builder.symbols,
+            nodes: builder.nodes,
+            roots: captured_roots,
+        })
+    }
+
+    pub fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Rebuild every captured root bottom-up inside `engine` using sort- and overload-aware
+    /// operator resolution, returning the built [`DagId`]s together with pinning [`RootGuard`]s.
+    pub fn rebuild(&self, engine: &mut Engine) -> Result<(Vec<DagId>, Vec<RootGuard>), DagEnvelopeError> {
+        let proper_sorts: HashMap<&str, SortId> = {
+            let sorts = engine.sorts();
+            (0..sorts.num_sorts())
+                .map(|i| SortId::from_raw(i as u32))
+                .filter(|&s| !sorts.sort(s).is_error)
+                .map(|s| (sorts.name(s), s))
+                .collect()
+        };
+        let resolved_sorts: Vec<SortId> = self
+            .sorts
+            .iter()
+            .map(|desc| match desc {
+                EnvelopeSort::Proper(name) => proper_sorts
+                    .get(name.as_str())
+                    .copied()
+                    .ok_or_else(|| DagEnvelopeError::UnknownSort(desc.clone())),
+                EnvelopeSort::KindOf { member } => {
+                    let member_sort = proper_sorts
+                        .get(member.as_str())
+                        .copied()
+                        .ok_or_else(|| DagEnvelopeError::UnknownSort(desc.clone()))?;
+                    let kind = engine.sorts().kind_of(member_sort);
+                    Ok(engine.sorts().error_sort(kind))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let resolve_op = |engine: &Engine,
+                          sym_ref: EnvelopeSymbolRef,
+                          sort_ref: EnvelopeSortRef,
+                          arg_sorts: &[SortId]|
+         -> Result<SymbolId, DagEnvelopeError> {
+            let sym = &self.symbols[sym_ref.0 as usize];
+            let expected_sort = resolved_sorts[sort_ref.0 as usize];
+            engine
+                .resolve_envelope_symbol(
+                    &sym.name,
+                    arg_sorts,
+                    expected_sort,
+                    sym.iter,
+                    sym.oo,
+                    sym.smt_number,
+                )
+                .ok_or_else(|| DagEnvelopeError::UnresolvedOperator {
+                    name: sym.name.clone(),
+                    arity: arg_sorts.len(),
+                    expected_sort: self.sorts[sort_ref.0 as usize].clone(),
+                })
+        };
+
+        let mut built_nodes: Vec<DagId> = Vec::with_capacity(self.nodes.len());
+        let mut temp_guards: Vec<RootGuard> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let built = match node {
+                EnvelopeNode::App {
+                    symbol,
+                    expected_sort,
+                    args,
+                } => {
+                    let arg_dags: Vec<DagId> = args.iter().map(|a| built_nodes[a.0 as usize]).collect();
+                    let arg_sorts: Vec<SortId> =
+                        arg_dags.iter().map(|&d| engine.sort_of(d)).collect();
+                    let target_sym = resolve_op(engine, *symbol, *expected_sort, &arg_sorts)?;
+                    engine
+                        .try_make_node(target_sym, arg_dags)
+                        .map_err(DagEnvelopeError::ReducerFault)?
+                }
+                EnvelopeNode::Acu {
+                    symbol,
+                    expected_sort,
+                    args,
+                } => {
+                    let pairs: Vec<(DagId, u32)> = args
+                        .iter()
+                        .map(|&(a, mult)| (built_nodes[a.0 as usize], mult))
+                        .collect();
+                    let mut arg_sorts = Vec::new();
+                    for &(child, mult) in &pairs {
+                        let s = engine.sort_of(child);
+                        arg_sorts.extend(std::iter::repeat_n(s, mult as usize));
+                    }
+                    let target_sym = resolve_op(engine, *symbol, *expected_sort, &arg_sorts)?;
+                    engine
+                        .try_make_acu(target_sym, pairs)
+                        .map_err(DagEnvelopeError::ReducerFault)?
+                }
+                EnvelopeNode::Iter {
+                    symbol,
+                    expected_sort,
+                    count,
+                    arg,
+                } => {
+                    let arg_dag = built_nodes[arg.0 as usize];
+                    let target_sym =
+                        resolve_op(engine, *symbol, *expected_sort, &[engine.sort_of(arg_dag)])?;
+                    engine
+                        .make_iter_decimal(target_sym, count, arg_dag)
+                        .ok_or_else(|| DagEnvelopeError::InvalidIterCount(count.clone()))?
+                }
+                EnvelopeNode::Str {
+                    symbol,
+                    expected_sort,
+                    value,
+                } => {
+                    let target_sym = resolve_op(engine, *symbol, *expected_sort, &[])?;
+                    engine.make_string(target_sym, value)
+                }
+                EnvelopeNode::Qid {
+                    symbol,
+                    expected_sort,
+                    value,
+                } => {
+                    let target_sym = resolve_op(engine, *symbol, *expected_sort, &[])?;
+                    engine.make_qid(target_sym, value)
+                }
+                EnvelopeNode::Float {
+                    symbol,
+                    expected_sort,
+                    bits,
+                } => {
+                    let target_sym = resolve_op(engine, *symbol, *expected_sort, &[])?;
+                    engine.make_float(target_sym, f64::from_bits(*bits))
+                }
+                EnvelopeNode::SmtNumber {
+                    symbol,
+                    expected_sort,
+                    value,
+                } => {
+                    let target_sym = resolve_op(engine, *symbol, *expected_sort, &[])?;
+                    engine.make_smt_number(target_sym, value.clone())
+                }
+            };
+            temp_guards.push(engine.root(built));
+            built_nodes.push(built);
+        }
+        let roots: Vec<DagId> = self.roots.iter().map(|r| built_nodes[r.0 as usize]).collect();
+        let root_guards = roots.iter().map(|&r| engine.root(r)).collect();
+        Ok((roots, root_guards))
+    }
 }

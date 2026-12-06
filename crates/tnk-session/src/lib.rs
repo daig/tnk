@@ -13,6 +13,7 @@ mod trace;
 use interpreter::{InterpreterRegistry, LocalInterpreterManager};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tnk_core::dag::DagId;
+use tnk_core::effect::HostEffectCatalog;
 use tnk_core::host::{HostFunctionCatalog, ReducerFault};
 use tnk_core::rewrite::{ExternalRun, RewriteStep, Rewriting};
 use tnk_core::search::Search;
@@ -35,10 +36,10 @@ use tnk_frontend::surface::ast::{
 use tnk_frontend::surface::parser::Parser;
 use tnk_modules::db::ModuleDb;
 use tnk_modules::load::{
-    DepRef, flatten_and_build_with_host_functions, module_dep_refs, view_dep_refs,
+    DepRef, flatten_and_build_with_host_catalogs, module_dep_refs, view_dep_refs,
 };
 use tnk_modules::meta::{MetaDescent, MetaState};
-use tnk_modules::view::{ViewDb, validate_view_with_host_functions};
+use tnk_modules::view::{ViewDb, validate_view_with_host_catalogs};
 use trace::{TraceFlags, render_trace};
 
 /// The result of evaluating one input submission: the text to print, and whether to exit the loop.
@@ -52,6 +53,7 @@ pub struct Eval {
 /// operators, and command terms intern consistently.
 pub struct Session {
     host_functions: HostFunctionCatalog,
+    host_effects: HostEffectCatalog,
     /// Optional safe-point GC cadence used only for non-resumable ordinary `reduce` commands.
     reduce_gc_interval: Option<u64>,
     /// First nested child-interpreter reducer fault, transferred to the owning semantic driver.
@@ -181,6 +183,7 @@ struct NarrowSession {
 #[derive(Default)]
 pub struct SessionBuilder {
     host_functions: HostFunctionCatalog,
+    host_effects: HostEffectCatalog,
     reduce_gc_interval: Option<u64>,
 }
 
@@ -189,6 +192,13 @@ impl SessionBuilder {
     /// interpreter built by this Session.
     pub fn host_functions(mut self, host_functions: HostFunctionCatalog) -> Self {
         self.host_functions = host_functions;
+        self
+    }
+
+    /// Configure the immutable transition-level host-effect capability catalog inherited by every
+    /// module and child interpreter built by this Session.
+    pub fn host_effects(mut self, host_effects: HostEffectCatalog) -> Self {
+        self.host_effects = host_effects;
         self
     }
 
@@ -203,7 +213,11 @@ impl SessionBuilder {
     }
 
     pub fn build(self) -> Session {
-        Session::with_configuration(self.host_functions, self.reduce_gc_interval)
+        Session::with_configuration(
+            self.host_functions,
+            self.host_effects,
+            self.reduce_gc_interval,
+        )
     }
 }
 
@@ -214,7 +228,7 @@ impl Default for Session {
 }
 
 impl Session {
-    /// Start a Session builder. By default its host-function catalog is empty.
+    /// Start a Session builder. By default its host-function and host-effect catalogs are empty.
     pub fn builder() -> SessionBuilder {
         SessionBuilder::default()
     }
@@ -225,10 +239,12 @@ impl Session {
 
     fn with_configuration(
         host_functions: HostFunctionCatalog,
+        host_effects: HostEffectCatalog,
         reduce_gc_interval: Option<u64>,
     ) -> Self {
         Self {
             host_functions,
+            host_effects,
             reduce_gc_interval,
             reducer_fault: None,
             interner: Interner::new(),
@@ -443,13 +459,14 @@ impl Session {
         let built = {
             let mods = &self.modules;
             let home_mod = |module: &str| mods.get(module);
-            flatten_and_build_with_host_functions(
+            flatten_and_build_with_host_catalogs(
                 &name,
                 &candidate_db,
                 &self.views,
                 &home_mod,
                 &mut self.interner,
                 &self.host_functions,
+                &self.host_effects,
             )
         };
 
@@ -522,12 +539,13 @@ impl Session {
     /// Validate and store a view. Success is silent; validation errors are emitted. A view can later serve
     /// as an instantiation argument and is available to `show view`.
     fn enter_view(&mut self, v: ViewDecl, out: &mut String) {
-        match validate_view_with_host_functions(
+        match validate_view_with_host_catalogs(
             &v,
             &self.db,
             &self.views,
             &mut self.interner,
             &self.host_functions,
+            &self.host_effects,
         ) {
             Ok(()) => {
                 let name = v.name.clone();
@@ -592,13 +610,14 @@ impl Session {
             let built = {
                 let mods = &self.modules;
                 let home_mod = |n: &str| mods.get(n);
-                flatten_and_build_with_host_functions(
+                flatten_and_build_with_host_catalogs(
                     &name,
                     &self.db,
                     &self.views,
                     &home_mod,
                     &mut self.interner,
                     &self.host_functions,
+                    &self.host_effects,
                 )
             };
             match built {
@@ -799,7 +818,7 @@ impl Session {
                         &self.views,
                         &mut self.meta_state,
                     )
-                    .with_host_functions(self.host_functions.clone());
+                    .with_host_catalogs(self.host_functions.clone(), self.host_effects.clone());
                     let result = lm
                         .built
                         .engine
@@ -986,6 +1005,7 @@ impl Session {
             Command::ERewrite { bound, gas, term, .. } => {
                 let Session {
                     host_functions,
+                    host_effects,
                     interner,
                     db,
                     modules,
@@ -1025,6 +1045,7 @@ impl Session {
                         &mut rw,
                         lm,
                         host_functions,
+                        host_effects,
                         interner,
                         db,
                         views,
@@ -2336,6 +2357,7 @@ fn drive_external_rewriting(
     rw: &mut Rewriting,
     lm: &mut LoadedModule,
     host_functions: &HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
     interner: &mut Interner,
     db: &ModuleDb,
     views: &ViewDb,
@@ -2345,7 +2367,7 @@ fn drive_external_rewriting(
 ) -> Result<RewriteStep, ReducerFault> {
     let mut outcome = {
         let mut descent = MetaDescent::new(interner, db, views, meta_state)
-            .with_host_functions(host_functions.clone());
+            .with_host_catalogs(host_functions.clone(), host_effects.clone());
         rw.try_run_with_external(&mut lm.built.engine, bound, &mut descent)?
     };
     loop {
@@ -2359,6 +2381,7 @@ fn drive_external_rewriting(
                         db,
                         views,
                         host_functions,
+                        host_effects,
                     );
                     let mut action = manager.handle(request);
                     if let Some(fault) = action.fault.take() {
@@ -2386,7 +2409,7 @@ fn drive_external_rewriting(
                 };
                 outcome = {
                     let mut descent = MetaDescent::new(interner, db, views, meta_state)
-                        .with_host_functions(host_functions.clone());
+                        .with_host_catalogs(host_functions.clone(), host_effects.clone());
                     rw.try_resume_external(&mut lm.built.engine, token, response, &mut descent)?
                         .expect("the scheduler resumes the token it was just given")
                 };

@@ -4,9 +4,13 @@
 //! frozen, object-role, and `special` attributes. Statements remain raw until the module grammar exists.
 
 use crate::lex::{Frag, Interner, Sym, TokKind, Token, is_punct, split_mixfix};
-use crate::sig::syntax::{BuiltModule, IdentitySpec, OpProfile, PendingHostBinding, SymbolSyntax};
+use crate::sig::syntax::{
+    BuiltModule, IdentitySpec, OpProfile, PendingHostBinding, PendingHostEffectBinding,
+    SymbolSyntax,
+};
 use crate::surface::ast::{Attrs, IdSide, PreModule, SpecialSpec};
 use std::collections::{HashMap, HashSet};
+use tnk_core::effect::HostEffectCatalog;
 use tnk_core::engine::Engine;
 use tnk_core::host::{
     HookSort, HostFunctionCatalog, HostFunctionKey, ResolvedHostHooks, StrictReducerDescriptor,
@@ -231,16 +235,22 @@ fn strict_eager_source_strategy(raw: &[u32], arity: usize) -> bool {
 }
 
 pub fn build_module(pm: &PreModule, interner: &mut Interner) -> R<BuiltModule> {
-    build_module_with_host_functions(pm, interner, &HostFunctionCatalog::default())
+    build_module_with_host_catalogs(
+        pm,
+        interner,
+        &HostFunctionCatalog::default(),
+        &HostEffectCatalog::default(),
+    )
 }
 
-/// Build a module against an immutable host-function capability catalog.
-pub(crate) fn build_module_with_host_functions(
+/// Build a module against immutable host-function and host-effect capability catalogs.
+pub(crate) fn build_module_with_host_catalogs(
     pm: &PreModule,
     interner: &mut Interner,
     host_functions: &HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
 ) -> R<BuiltModule> {
-    let mut engine = Engine::with_host_functions(host_functions.clone());
+    let mut engine = Engine::with_host_catalogs(host_functions.clone(), host_effects.clone());
     let mut sorts: HashMap<String, SortId> = HashMap::new();
 
     // 1. Sorts + subsorts, then close.
@@ -589,19 +599,23 @@ pub(crate) fn build_module_with_host_functions(
     }
 
     let mut pending_host_bindings: Vec<PendingHostBinding> = Vec::new();
+    let mut pending_host_effect_bindings: Vec<PendingHostEffectBinding> = Vec::new();
     let mut host_binding_index = HashMap::new();
+    let mut host_effect_binding_index = HashMap::new();
     let mut host_key_by_group: HashMap<(String, usize), String> = HashMap::new();
     let mut unattached_host_groups = HashSet::new();
+    let mut effect_key_by_group: HashMap<(String, usize), String> = HashMap::new();
+    let mut unattached_effect_groups = HashSet::new();
     for (idx, od) in pm.ops.iter().enumerate() {
         let attrs = &pm.ops[attr_sources[idx]].attrs;
         let name = canonical_name(&od.name, interner);
         let arity = od.domain.len();
         let host_group = (name.clone(), arity);
-        let host_attachment = match attrs
+        let id_hook = attrs
             .special
             .as_ref()
-            .and_then(|spec| spec.id_hook.as_ref().map(|hook| (spec, hook)))
-        {
+            .and_then(|spec| spec.id_hook.as_ref().map(|hook| (spec, hook)));
+        let host_attachment = match id_hook {
             Some((spec, (class, data))) if class == "HostFunctionSymbol" => {
                 if data.len() != 1 {
                     return Err(format!(
@@ -643,6 +657,37 @@ pub(crate) fn build_module_with_host_functions(
             }
             _ => None,
         };
+        let effect_attachment = match id_hook {
+            Some((spec, (class, data))) if class == "HostEffectSymbol" => {
+                if data.len() != 1 {
+                    return Err(format!(
+                        "host effect operator `{}` requires exactly one HostEffectSymbol \
+                         capability key",
+                        name
+                    ));
+                }
+                if attrs.ctor || od.attrs.ctor {
+                    return Err(format!(
+                        "host effect operator `{}` cannot be declared as a constructor (`ctor`)",
+                        name
+                    ));
+                }
+                if attrs.poly.is_some() || op_syms[idx].len() != 1 {
+                    return Err(format!(
+                        "host effect operator `{}` cannot use a polymorphic declaration",
+                        name
+                    ));
+                }
+                if !spec.op_hooks.is_empty() || !spec.term_hooks.is_empty() {
+                    return Err(format!(
+                        "host effect operator `{}` does not accept op-hook or term-hook attachments",
+                        name
+                    ));
+                }
+                Some(data[0].clone())
+            }
+            _ => None,
+        };
         match &host_attachment {
             Some((key, _)) => {
                 if unattached_host_groups.contains(&host_group) {
@@ -670,7 +715,37 @@ pub(crate) fn build_module_with_host_functions(
                          HostFunctionSymbol attachment"
                     ));
                 }
-                unattached_host_groups.insert(host_group);
+                unattached_host_groups.insert(host_group.clone());
+            }
+        }
+        match &effect_attachment {
+            Some(key) => {
+                if unattached_effect_groups.contains(&host_group) {
+                    return Err(format!(
+                        "host effect operator `{name}` is merged with a declaration that has no matching \
+                         HostEffectSymbol attachment"
+                    ));
+                }
+                match effect_key_by_group.get(&host_group) {
+                    Some(previous) if previous != key => {
+                        return Err(format!(
+                            "host effect operator `{name}` has inconsistent overload bindings"
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        effect_key_by_group.insert(host_group, key.clone());
+                    }
+                }
+            }
+            None => {
+                if effect_key_by_group.contains_key(&host_group) {
+                    return Err(format!(
+                        "host effect operator `{name}` is merged with a declaration that has no matching \
+                         HostEffectSymbol attachment"
+                    ));
+                }
+                unattached_effect_groups.insert(host_group);
             }
         }
         let mut special = match &attrs.special {
@@ -761,6 +836,30 @@ pub(crate) fn build_module_with_host_functions(
                     }
                 }
             }
+            if let Some(key) = &effect_attachment {
+                engine
+                    .validate_host_effect_binding(sym, key)
+                    .map_err(|error| format!("host effect operator `{}`: {error}", name))?;
+                match host_effect_binding_index.get(&sym).copied() {
+                    Some(binding_index) => {
+                        let previous: &PendingHostEffectBinding =
+                            &pending_host_effect_bindings[binding_index];
+                        if previous.key != *key {
+                            return Err(format!(
+                                "host effect operator `{}` has inconsistent overload bindings",
+                                canonical_name(&od.name, interner)
+                            ));
+                        }
+                    }
+                    None => {
+                        host_effect_binding_index.insert(sym, pending_host_effect_bindings.len());
+                        pending_host_effect_bindings.push(PendingHostEffectBinding {
+                            symbol: sym,
+                            key: key.clone(),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -841,6 +940,7 @@ pub(crate) fn build_module_with_host_functions(
         statements: Vec::new(), // loaded separately after the module grammar is available
         eq_traces: Vec::new(),  // populated with source-form trace metadata by load_statements
         pending_host_bindings,
+        pending_host_effect_bindings,
         mb_traces: Vec::new(),
         rl_traces: Vec::new(),
         oo_completion_diagnostics: Vec::new(),

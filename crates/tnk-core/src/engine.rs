@@ -14,6 +14,11 @@
 use crate::arena::Arena;
 use crate::dag::{DagId, DagNode, NaValue, NodeTerm};
 use crate::descent::{DescentOps, MetaCtx, NullDescent};
+use crate::effect::{
+    EffectDecision, HostEffectBindingError, HostEffectBindingId, HostEffectCatalog, HostEffectId,
+    HostEffectKey, HostEffectVisitor, MintedTicket, ResolvedHostEffectBinding, StampReport,
+    StepBudget, TicketIdCodec, TicketSchema,
+};
 use crate::external::{ExternalRewriteBreakdown, ExternalTargetToken, MetaEnvelope};
 use crate::host::{
     HookSort, HostBindingError, HostBindingId, HostFunctionCatalog, HostFunctionId,
@@ -36,6 +41,7 @@ use crate::theory::{LhsAutomaton, RewriteMatchContext, Subproblem};
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 /// Conservative static register pressure for constructing `term` into a substitution slot.
 ///
@@ -527,6 +533,10 @@ pub(crate) struct Signature {
     host_functions: HostFunctionCatalog,
     /// Signature-local hook and declaration bindings referenced by `SpecialOp::HostFunction`.
     host_bindings: Vec<ResolvedHostBinding>,
+    /// Immutable transition-level host effect catalog configured for this signature.
+    host_effects: HostEffectCatalog,
+    /// Signature-local effect bindings referenced by `SpecialOp::HostEffect`.
+    host_effect_bindings: Vec<ResolvedHostEffectBinding>,
     /// One-way lifecycle guard: semantic execution prevents later host attachment or replacement.
     host_bindings_sealed: Cell<bool>,
 }
@@ -981,11 +991,13 @@ pub(crate) struct Runtime {
     /// Fault captured across an infallible theory-construction seam (notably lazy identity DAGs).
     /// The enclosing fallible semantic driver consumes it before reporting success.
     reducer_fault: Option<ReducerFault>,
+    /// Optional cooperative step and cancellation budget checked at amortized safe points.
+    step_budget: Option<StepBudget>,
 }
 
 #[derive(Default)]
 pub struct Engine {
-    sig: Signature,
+    sig: Rc<Signature>,
     rt: Runtime,
 }
 
@@ -1016,6 +1028,8 @@ impl Default for Signature {
             substitution_layout_estimates: Vec::default(),
             host_functions: HostFunctionCatalog::default(),
             host_bindings: Vec::default(),
+            host_effects: HostEffectCatalog::default(),
+            host_effect_bindings: Vec::default(),
             host_bindings_sealed: Cell::new(false),
         }
     }
@@ -1920,6 +1934,75 @@ impl Signature {
         Ok(binding)
     }
 
+    fn validate_host_effect(
+        &self,
+        sym: SymbolId,
+        key: &str,
+    ) -> Result<(HostEffectId, usize), HostEffectBindingError> {
+        if self.host_bindings_sealed.get() {
+            return Err(HostEffectBindingError::SignatureSealed);
+        }
+        let key = HostEffectKey::parse(key)
+            .map_err(|error| HostEffectBindingError::InvalidKey(error.to_string()))?;
+        let effect_id = self
+            .host_effects
+            .resolve(&key)
+            .ok_or_else(|| HostEffectBindingError::MissingCapability(key.clone()))?;
+
+        if let Some(special) = self.symbols.get(sym).special() {
+            return match special {
+                SpecialOp::HostEffect(_) => Err(HostEffectBindingError::DuplicateBinding),
+                _ => Err(HostEffectBindingError::InvalidOperator(format!(
+                    "operator `{}` already has a non-effect special attachment",
+                    self.symbols.get(sym).name()
+                ))),
+            };
+        }
+
+        let descriptor = self.host_effects.descriptor(effect_id);
+        let symbol = self.symbols.get(sym);
+        if symbol.is_constructor() {
+            return Err(HostEffectBindingError::InvalidOperator(format!(
+                "host-effect operator `{}` cannot be declared as a constructor (`ctor`)",
+                symbol.name()
+            )));
+        }
+        if symbol.arity() != descriptor.arity() {
+            return Err(HostEffectBindingError::InvalidOperator(format!(
+                "host-effect operator `{}` has arity {}, but `{key}` requires {}",
+                symbol.name(),
+                symbol.arity(),
+                descriptor.arity()
+            )));
+        }
+        Ok((effect_id, descriptor.arity()))
+    }
+
+    fn bind_host_effect(
+        &mut self,
+        sym: SymbolId,
+        key: &str,
+    ) -> Result<HostEffectBindingId, HostEffectBindingError> {
+        let (effect_id, _arity) = self.validate_host_effect(sym, key)?;
+        let binding = HostEffectBindingId::from_index(self.host_effect_bindings.len());
+        self.host_effect_bindings
+            .push(ResolvedHostEffectBinding { effect_id });
+        self.symbols.get_mut(sym).special = Some(SpecialOp::HostEffect(binding));
+        Ok(binding)
+    }
+
+    pub(crate) fn host_effect_binding(
+        &self,
+        binding: HostEffectBindingId,
+    ) -> &ResolvedHostEffectBinding {
+        &self.host_effect_bindings[binding.index()]
+    }
+
+    pub(crate) fn host_effect_key(&self, binding: HostEffectBindingId) -> &HostEffectKey {
+        self.host_effects
+            .key(self.host_effect_bindings[binding.index()].effect_id)
+    }
+
     pub(crate) fn host_binding(&self, binding: HostBindingId) -> &ResolvedHostBinding {
         &self.host_bindings[binding.index()]
     }
@@ -1949,9 +2032,9 @@ impl Signature {
         assert!(
             !matches!(
                 self.symbols.get(sym).special,
-                Some(SpecialOp::HostFunction(_))
+                Some(SpecialOp::HostFunction(_) | SpecialOp::HostEffect(_))
             ),
-            "a strict host binding cannot be replaced"
+            "a strict host or effect binding cannot be replaced"
         );
         if let SpecialOp::Branch { .. } = op {
             // Branch attachment is idempotent because flattened imports can revisit the same symbol.
@@ -2722,10 +2805,6 @@ impl Signature {
     pub(crate) fn eq_epoch(&self) -> u32 {
         self.eq_epoch
     }
-
-    fn invalidate_normal_forms(&mut self) {
-        self.eq_epoch += 1;
-    }
 }
 
 // ======================================================================================
@@ -2733,6 +2812,50 @@ impl Signature {
 // ======================================================================================
 
 impl Runtime {
+    /// Reset every cached normal form in this runtime without mutating a potentially shared `Signature`.
+    pub(crate) fn invalidate_normal_forms(&mut self) {
+        self.dags.for_each_mut(|node| {
+            node.reduced_epoch = 0;
+            node.nf = None;
+        });
+    }
+
+    #[inline]
+    pub(crate) fn check_step_budget_entry(&mut self) -> Result<(), ReducerFault> {
+        let Some(budget) = self.step_budget.as_mut() else {
+            return Ok(());
+        };
+        if budget.is_cancelled() {
+            return Err(ReducerFault::cancelled());
+        }
+        if let Some(limit) = budget.limit()
+            && budget.used() >= limit
+        {
+            return Err(ReducerFault::step_budget_exceeded(budget.used(), Some(limit)));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn tick_step_budget(&mut self, steps: u64) -> Result<(), ReducerFault> {
+        if let Some(budget) = self.step_budget.as_mut() {
+            budget.charge(steps)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn step_budget_max_states(&self) -> Option<usize> {
+        self.step_budget.as_ref().and_then(StepBudget::max_states)
+    }
+
+    #[inline]
+    fn step_budget_stride(&self, default_stride: u32) -> u32 {
+        match &self.step_budget {
+            Some(budget) => budget.next_stride(default_stride),
+            None => default_stride,
+        }
+    }
     // ---- DAG construction ----
 
     /// Allocate a node with its structural base sort and account for safe-point GC. Membership
@@ -3296,6 +3419,15 @@ impl Runtime {
         )
     }
 
+    fn ensure_identity_loaded(&mut self, sig: &Signature, identity: IdentityId) {
+        if sig.identity_constant(identity).is_none()
+            && !self.identity_dags.contains_key(&identity)
+            && !self.identity_building.contains(&identity)
+        {
+            self.identity_dag(sig, identity);
+        }
+    }
+
     fn make_acu_normalized(
         &mut self,
         sig: &Signature,
@@ -3309,6 +3441,9 @@ impl Runtime {
             "make_acu on a non-ACU symbol"
         );
         let identity = sig.symbol(symbol).identity();
+        if let Some(id) = identity {
+            self.ensure_identity_loaded(sig, id);
+        }
         let epoch = sig.eq_epoch();
 
         // Ordinary construction defers unreduced nested applications to retain bottom-up rewrite
@@ -3496,6 +3631,9 @@ impl Runtime {
         flat: Vec<(DagId, u32)>,
     ) -> DagId {
         let identity = sig.symbol(symbol).identity();
+        if let Some(id) = identity {
+            self.ensure_identity_loaded(sig, id);
+        }
         let mut flat: Vec<(DagId, u32)> = flat
             .into_iter()
             .filter(|&(arg, m)| {
@@ -3564,6 +3702,13 @@ impl Runtime {
         let identity = sym.identity();
         let left_identity = sym.left_identity();
         let right_identity = sym.right_identity();
+        for id in identity
+            .into_iter()
+            .chain(left_identity)
+            .chain(right_identity)
+        {
+            self.ensure_identity_loaded(sig, id);
+        }
         let epoch = sig.eq_epoch();
 
         // A stack in reverse source order preserves AU ordering while recursively flattening at an
@@ -3658,6 +3803,10 @@ impl Runtime {
         );
         let sym = sig.symbol(symbol);
         let idem = sym.axioms.idem;
+        for id in sym.left_identity().into_iter().chain(sym.right_identity()) {
+            self.ensure_identity_loaded(sig, id);
+        }
+        let sym = sig.symbol(symbol);
         if sym
             .left_identity()
             .is_some_and(|id| self.is_identity(sig, id, x))
@@ -4184,6 +4333,7 @@ impl Runtime {
         if let (Some(trace), Some(len)) = (&mut self.trace, checkpoint.trace_len) {
             trace.truncate(len);
         }
+        self.invalidate_normal_forms();
     }
 
     /// Total equational rewrites applied so far.
@@ -4238,6 +4388,10 @@ impl Runtime {
         self.reducer_fault = Some(fault);
     }
 
+    pub(crate) fn has_reducer_fault(&self) -> bool {
+        self.reducer_fault.is_some()
+    }
+
     fn check_reducer_fault(&mut self) -> Result<(), ReducerFault> {
         match self.reducer_fault.take() {
             Some(fault) => Err(fault),
@@ -4264,7 +4418,9 @@ impl Runtime {
         root: DagId,
         descent: &mut dyn DescentOps,
     ) -> Result<DagId, ReducerFault> {
+        const BUDGET_STRIDE: u32 = 64;
         self.check_reducer_fault()?;
+        self.check_step_budget_entry()?;
         sig.mark_host_execution();
         if self.node(root).reduced_epoch == sig.eq_epoch() {
             // Return the recorded out-of-place normal form; `None` means the node itself is canonical.
@@ -4276,8 +4432,24 @@ impl Runtime {
         // Carries a just-completed child's normal form up to the parent frame waiting on it.
         let mut child_result: Option<DagId> = None;
 
+        let budget_active = self.step_budget.is_some();
+        let mut budget_stride = if budget_active {
+            self.step_budget_stride(BUDGET_STRIDE)
+        } else {
+            u32::MAX
+        };
+        let mut budget_countdown = budget_stride;
+
         loop {
             self.check_reducer_fault()?;
+            if budget_active {
+                budget_countdown -= 1;
+                if budget_countdown == 0 {
+                    self.tick_step_budget(u64::from(budget_stride))?;
+                    budget_stride = self.step_budget_stride(BUDGET_STRIDE);
+                    budget_countdown = budget_stride;
+                }
+            }
             // Invariant: `stack` is non-empty throughout the body. It starts with the root frame and
             // the only `pop` (below) is immediately followed by a `return` when it empties, so the
             // loop never re-enters with an empty stack — the `expect`s below are therefore unreachable.
@@ -4454,6 +4626,12 @@ impl Runtime {
                     }
                     stack.pop();
                     if stack.is_empty() {
+                        if budget_active {
+                            let spent = u64::from(budget_stride - budget_countdown);
+                            if spent > 0 {
+                                self.tick_step_budget(spent)?;
+                            }
+                        }
                         return Ok(done);
                     }
                     child_result = Some(done);
@@ -4522,6 +4700,12 @@ impl Runtime {
             }
             stack.pop();
             if stack.is_empty() {
+                if budget_active {
+                    let spent = u64::from(budget_stride - budget_countdown);
+                    if spent > 0 {
+                        self.tick_step_budget(spent)?;
+                    }
+                }
                 return Ok(rebuilt);
             }
             child_result = Some(rebuilt);
@@ -4706,6 +4890,7 @@ impl Runtime {
                     );
                     (self.try_host_function(sig, id, *binding)?, Some(*binding))
                 }
+                SpecialOp::HostEffect(_) => (None, None),
                 _ => (self.try_special(sig, id, op, descent)?, None),
             };
             self.check_reducer_fault()?;
@@ -4837,6 +5022,9 @@ impl Runtime {
             StmtKind::Membership => unreachable!("memberships are not driven through drive_match"),
         };
         while sp.next(self, sig, subst) {
+            if self.step_budget.is_some() {
+                self.tick_step_budget(1)?;
+            }
             // Conditional statements: each matcher solution is a *trial* — evaluate the condition, and on
             // failure backtrack into the next solution. Unconditional statements short-circuit (no call)
             // — the free reduce hot path.
@@ -5335,6 +5523,9 @@ impl Runtime {
 
         // At each position, collect every (rule, result), splicing the result back to the root.
         for pos_idx in 0..positions.len() {
+            if self.step_budget.is_some() {
+                self.tick_step_budget(1)?;
+            }
             let node = positions[pos_idx].node;
             let mut local: Vec<(u32, DagId, u64, RootGuard)> = Vec::new();
             self.all_successors_at(sig, node, &mut local)?;
@@ -5633,6 +5824,9 @@ impl Runtime {
         kind: StmtKind,
         stmt_id: u32,
     ) -> Result<bool, ReducerFault> {
+        if self.step_budget.is_some() {
+            self.tick_step_budget(1)?;
+        }
         let Some(frag) = condition.get(i) else {
             return Ok(true); // every fragment satisfied
         };
@@ -5780,6 +5974,9 @@ impl Runtime {
         }];
         let mut frontier = VecDeque::from([0usize]);
         while let Some(state_index) = frontier.pop_front() {
+            if self.step_budget.is_some() {
+                self.tick_step_budget(1)?;
+            }
             let state = states[state_index].node;
             for &fv in fresh_vars {
                 subst.unbind(fv);
@@ -5906,17 +6103,60 @@ impl Engine {
 }
 
 impl Engine {
+    #[inline]
+    fn sig_mut(&mut self) -> &mut Signature {
+        Rc::get_mut(&mut self.sig)
+            .expect("signature cannot be mutated while shared across forked engines")
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
     /// Create an empty engine whose signature may bind functions from `catalog` before execution.
     pub fn with_host_functions(catalog: HostFunctionCatalog) -> Self {
         let mut engine = Self::default();
-        engine.sig.host_functions = catalog;
+        engine.sig_mut().host_functions = catalog;
         engine
     }
 
-    /// The immutable capability catalog configured for this engine.
+    /// Create an empty engine whose signature may bind transition-level effects from `catalog`.
+    pub fn with_host_effects(catalog: HostEffectCatalog) -> Self {
+        let mut engine = Self::default();
+        engine.sig_mut().host_effects = catalog;
+        engine
+    }
+
+    /// Create an empty engine configured with both strict reducer functions and host effects.
+    pub fn with_host_catalogs(
+        functions: HostFunctionCatalog,
+        effects: HostEffectCatalog,
+    ) -> Self {
+        let mut engine = Self::default();
+        let sig = engine.sig_mut();
+        sig.host_functions = functions;
+        sig.host_effects = effects;
+        engine
+    }
+
+    /// Seal host bindings on this signature and spawn a fresh [`Engine`] sharing the immutable
+    /// [`Signature`] with an empty [`Runtime`] (zero DAGs allocated).
+    pub fn fork_empty_runtime(&self) -> Engine {
+        self.sig.mark_host_execution();
+        Engine {
+            sig: Rc::clone(&self.sig),
+            rt: Runtime::default(),
+        }
+    }
+
+    /// Seal host bindings, fork an empty runtime sharing `Rc<Signature>`, and eagerly materialize
+    /// any attached compound identities into the child runtime.
+    pub fn try_fork_runtime(&self) -> Result<Engine, ReducerFault> {
+        let mut child = self.fork_empty_runtime();
+        child.try_prepare_identities()?;
+        Ok(child)
+    }
+
+    /// The immutable strict-function capability catalog configured for this engine.
     ///
     /// Select a different catalog by constructing a new [`Engine`]; the shared accessor cannot
     /// replace an existing engine's reducer implementations:
@@ -5931,6 +6171,11 @@ impl Engine {
     /// ```
     pub fn host_functions(&self) -> &HostFunctionCatalog {
         &self.sig.host_functions
+    }
+
+    /// The immutable transition-level host-effect catalog configured for this engine.
+    pub fn host_effects(&self) -> &HostEffectCatalog {
+        &self.sig.host_effects
     }
 
     /// Validate a prospective strict reducer attachment without mutating the signature.
@@ -5955,7 +6200,34 @@ impl Engine {
         key: &str,
         hooks: ResolvedHostHooks,
     ) -> Result<HostBindingId, HostBindingError> {
-        self.sig.bind_host_function(symbol, key, hooks)
+        if self.sig.host_bindings_sealed.get() {
+            return Err(HostBindingError::SignatureSealed);
+        }
+        self.sig_mut().bind_host_function(symbol, key, hooks)
+    }
+
+    /// Validate a prospective transition-level host-effect attachment without mutating the signature.
+    pub fn validate_host_effect_binding(
+        &self,
+        symbol: SymbolId,
+        key: &str,
+    ) -> Result<(), HostEffectBindingError> {
+        self.sig.validate_host_effect(symbol, key).map(|_| ())
+    }
+
+    /// Bind a signature operator to one transition-level host effect before execution begins.
+    ///
+    /// `HostEffectSymbol` operators stay completely inert during equational `reduce` and can be
+    /// inspected in `O(1)` via [`Symbol::host_effect_binding`].
+    pub fn bind_host_effect(
+        &mut self,
+        symbol: SymbolId,
+        key: &str,
+    ) -> Result<HostEffectBindingId, HostEffectBindingError> {
+        if self.sig.host_bindings_sealed.get() {
+            return Err(HostEffectBindingError::SignatureSealed);
+        }
+        self.sig_mut().bind_host_effect(symbol, key)
     }
 
     /// Module-wide lower bound for substitution layouts. Narrowing places state variables at or
@@ -5997,10 +6269,10 @@ impl Engine {
     // ---- sort signature ----
 
     pub fn add_sort(&mut self, name: impl Into<String>) -> SortId {
-        self.sig.add_sort(name)
+        self.sig_mut().add_sort(name)
     }
     pub fn add_subsort(&mut self, sub: SortId, sup: SortId) {
-        self.sig.add_subsort(sub, sup);
+        self.sig_mut().add_subsort(sub, sup);
     }
     /// A declared subsort cycle, if any, as a witness path `[s0, ..., s0]` (see
     /// [`Sorts::subsort_cycle`]). [`close_sorts`](Self::close_sorts) requires an acyclic order;
@@ -6012,7 +6284,7 @@ impl Engine {
     /// Panics if the declared subsorts contain a cycle; check [`subsort_cycle`](Self::subsort_cycle)
     /// first when the declarations come from user input.
     pub fn close_sorts(&mut self) {
-        self.sig.close_sorts();
+        self.sig_mut().close_sorts();
     }
     pub fn sorts(&self) -> &Sorts {
         self.sig.sorts()
@@ -6069,8 +6341,9 @@ impl Engine {
     /// Register an `SMT_NumberSymbol` constructor and the SMT type of its range sort.
     pub fn register_smt_number(&mut self, symbol: SymbolId, sort: SortId, kind: SmtType) {
         let component = self.sig.sorts.kind_of(sort);
-        self.sig.smt_info.set_sort_type(sort, kind);
-        self.sig.smt_info.set_number_symbol(component, symbol);
+        let sig = self.sig_mut();
+        sig.smt_info.set_sort_type(sort, kind);
+        sig.smt_info.set_number_symbol(component, symbol);
         self.set_symbol_class(symbol, SymbolClass::SmtNumber);
     }
 
@@ -6080,19 +6353,21 @@ impl Engine {
         let decls = self.symbol_declarations(symbol);
         match op {
             SmtOp::True | SmtOp::False => {
+                let sig = self.sig_mut();
                 for (_, range) in decls {
-                    self.sig.smt_info.set_sort_type(range, SmtType::Boolean);
+                    sig.smt_info.set_sort_type(range, SmtType::Boolean);
                 }
                 if op == SmtOp::True {
-                    self.sig.smt_info.set_true_symbol(symbol);
+                    sig.smt_info.set_true_symbol(symbol);
                 }
             }
-            SmtOp::And => self.sig.smt_info.set_conjunction(symbol),
+            SmtOp::And => self.sig_mut().smt_info.set_conjunction(symbol),
             SmtOp::Equals => {
+                let sig = self.sig_mut();
                 for (domain, _) in decls {
                     if let Some(&sort) = domain.first() {
-                        let kind = self.sig.sorts.kind_of(sort);
-                        self.sig.smt_info.set_equality(kind, symbol);
+                        let kind = sig.sorts.kind_of(sort);
+                        sig.smt_info.set_equality(kind, symbol);
                     }
                 }
             }
@@ -6108,7 +6383,7 @@ impl Engine {
         domain: Vec<SortId>,
         range: SortId,
     ) -> SymbolId {
-        self.sig.add_op(name, domain, range)
+        self.sig_mut().add_op(name, domain, range)
     }
 
     /// Attach an additional declaration to an existing operator (ad-hoc / subsort overloading); the
@@ -6116,7 +6391,7 @@ impl Engine {
     /// are tried in insertion order, so the first `add_op*` declaration wins an incomparable tie. Add
     /// every declaration before building a node of `sym`, because construction caches sorts.
     pub fn add_op_decl(&mut self, sym: SymbolId, domain: Vec<SortId>, range: SortId) {
-        self.sig.add_op_decl(sym, domain, range);
+        self.sig_mut().add_op_decl(sym, domain, range);
     }
 
     /// Frontend declaration path: preserve this overload's own constructor bit instead of applying
@@ -6128,17 +6403,18 @@ impl Engine {
         range: SortId,
         ctor: bool,
     ) {
-        self.sig.add_op_decl_with_ctor(sym, domain, range, ctor);
+        self.sig_mut()
+            .add_op_decl_with_ctor(sym, domain, range, ctor);
     }
 
     /// Record that folded overload declarations disagree on their structural constructor axioms.
     pub fn mark_inconsistent_constructor_axioms(&mut self, sym: SymbolId) {
-        self.sig.mark_inconsistent_constructor_axioms(sym);
+        self.sig_mut().mark_inconsistent_constructor_axioms(sym);
     }
 
     /// Mark an operator as a constructor (`[ctor]`); reduction-inert metadata used by symbolic analyses.
     pub fn set_ctor(&mut self, sym: SymbolId) {
-        self.sig.set_ctor(sym);
+        self.sig_mut().set_ctor(sym);
     }
 
     /// Whether every declaration of `sym` is a constructor (`[ctor]`).
@@ -6149,7 +6425,7 @@ impl Engine {
     /// Install an operator evaluation strategy: positive entries are 1-based argument positions and
     /// `0` is a top-rewrite attempt. An empty slice selects the standard eager strategy.
     pub fn set_strategy(&mut self, sym: SymbolId, raw: &[u32]) {
-        self.sig.set_strategy(sym, raw);
+        self.sig_mut().set_strategy(sym, raw);
     }
 
     /// Mark 1-based frozen argument positions on `sym`; an empty slice freezes every argument.
@@ -6159,7 +6435,7 @@ impl Engine {
     /// position. This makes declaration input recoverable without weakening the signature invariant.
     #[must_use]
     pub fn set_frozen(&mut self, sym: SymbolId, raw: &[u32]) -> bool {
-        self.sig.set_frozen(sym, raw)
+        self.sig_mut().set_frozen(sym, raw)
     }
 
     pub(crate) fn is_frozen_arg(&self, sym: SymbolId, arg: usize) -> bool {
@@ -6176,7 +6452,7 @@ impl Engine {
         message: bool,
         portal: bool,
     ) {
-        self.sig.set_oo_flags(
+        self.sig_mut().set_oo_flags(
             sym,
             OoFlags {
                 config,
@@ -6193,7 +6469,7 @@ impl Engine {
         if let SymbolClass::Variable { rank } = class {
             self.rt.var_ranks.insert(sym, rank);
         }
-        self.sig.symbols.get_mut(sym).class = class;
+        self.sig_mut().symbols.get_mut(sym).class = class;
     }
 
     /// Reserve a two-sided identity slot before the ground term is parsed. This supports mutually
@@ -6202,12 +6478,13 @@ impl Engine {
         assert!(
             !matches!(
                 self.sig.symbol(sym).special(),
-                Some(SpecialOp::HostFunction(_))
+                Some(SpecialOp::HostFunction(_) | SpecialOp::HostEffect(_))
             ),
-            "a strict host operator's theory is sealed at binding"
+            "a strict host or effect operator's theory is sealed at binding"
         );
-        let identity = self.sig.reserve_identity(sort);
-        self.sig.symbols.get_mut(sym).identity = Some(identity);
+        let sig = self.sig_mut();
+        let identity = sig.reserve_identity(sort);
+        sig.symbols.get_mut(sym).identity = Some(identity);
     }
 
     /// Reserve a one-sided identity slot before its ground term is parsed.
@@ -6215,12 +6492,13 @@ impl Engine {
         assert!(
             !matches!(
                 self.sig.symbol(sym).special(),
-                Some(SpecialOp::HostFunction(_))
+                Some(SpecialOp::HostFunction(_) | SpecialOp::HostEffect(_))
             ),
-            "a strict host operator's theory is sealed at binding"
+            "a strict host or effect operator's theory is sealed at binding"
         );
-        let identity = self.sig.reserve_identity(sort);
-        self.sig.symbols.get_mut(sym).one_sided_id = Some((side, identity));
+        let sig = self.sig_mut();
+        let identity = sig.reserve_identity(sort);
+        sig.symbols.get_mut(sym).one_sided_id = Some((side, identity));
     }
 
     /// Install the parsed ground term into a previously reserved identity slot.
@@ -6228,9 +6506,9 @@ impl Engine {
         assert!(
             !matches!(
                 self.sig.symbol(sym).special(),
-                Some(SpecialOp::HostFunction(_))
+                Some(SpecialOp::HostFunction(_) | SpecialOp::HostEffect(_))
             ),
-            "a strict host operator's identity is sealed at binding"
+            "a strict host or effect operator's identity is sealed at binding"
         );
         let identity = self
             .sig
@@ -6239,7 +6517,7 @@ impl Engine {
             .expect("identity slot not reserved");
         assert!(term.is_ground(), "identity term must be ground");
         let sort = self.sig.term_sort(&term);
-        *self.sig.identities.get_mut(identity) = Identity {
+        *self.sig_mut().identities.get_mut(identity) = Identity {
             term: Some(term),
             sort,
         };
@@ -6250,9 +6528,9 @@ impl Engine {
         assert!(
             !matches!(
                 self.sig.symbol(sym).special(),
-                Some(SpecialOp::HostFunction(_))
+                Some(SpecialOp::HostFunction(_) | SpecialOp::HostEffect(_))
             ),
-            "a strict host operator's identity is sealed at binding"
+            "a strict host or effect operator's identity is sealed at binding"
         );
         let identity = self
             .sig
@@ -6262,7 +6540,7 @@ impl Engine {
             .1;
         assert!(term.is_ground(), "identity term must be ground");
         let sort = self.sig.term_sort(&term);
-        *self.sig.identities.get_mut(identity) = Identity {
+        *self.sig_mut().identities.get_mut(identity) = Identity {
             term: Some(term),
             sort,
         };
@@ -6313,8 +6591,35 @@ impl Engine {
                 .then_some(id)
             })
             .unwrap_or(proposed);
-        self.sig.succ_zeros.insert(succ, zero);
+        self.sig_mut().succ_zeros.insert(succ, zero);
         zero
+    }
+
+    /// Pre-populate per-sort internal variable symbols for every closed sort (including error sorts).
+    /// Calling this at module-build time ensures [`Self::variable_symbol`] and [`Self::make_var`] can
+    /// execute read-only lookups on forked engines sharing `Rc<Signature>`.
+    pub fn prepare_var_symbols(&mut self) {
+        let num_sorts = self.sig.sorts.num_sorts();
+        for index in 0..num_sorts {
+            let sort = SortId::from_raw(index as u32);
+            self.ensure_var_symbol_registered(sort);
+        }
+    }
+
+    fn ensure_var_symbol_registered(&mut self, sort: SortId) -> SymbolId {
+        let kind = self.sig.sorts().kind_of(sort);
+        let is_error = self.sig.sorts().sort(sort).is_error;
+        if let Some(&sym) = self.sig.var_symbols.get(&sort) {
+            self.rt.sort_var_meta.entry(sym).or_insert((kind, is_error));
+            return sym;
+        }
+        let name = self.sig.sorts().name(sort).to_string();
+        let sig = self.sig_mut();
+        let sym = sig.add_op(name, vec![], sort);
+        sig.symbols.get_mut(sym).class = SymbolClass::SortVariable;
+        sig.var_symbols.insert(sort, sym);
+        self.rt.sort_var_meta.insert(sym, (kind, is_error));
+        sym
     }
 
     /// Lazily create and cache one internal variable symbol per sort. Demand order is observable in
@@ -6372,18 +6677,7 @@ impl Engine {
         });
     }
     pub fn variable_symbol(&mut self, sort: SortId) -> SymbolId {
-        let kind = self.sig.sorts().kind_of(sort);
-        let is_error = self.sig.sorts().sort(sort).is_error;
-        if let Some(&sym) = self.sig.var_symbols.get(&sort) {
-            self.rt.sort_var_meta.entry(sym).or_insert((kind, is_error));
-            return sym;
-        }
-        let name = self.sig.sorts().name(sort).to_string();
-        let sym = self.sig.add_op(name, vec![], sort);
-        self.sig.symbols.get_mut(sym).class = SymbolClass::SortVariable;
-        self.sig.var_symbols.insert(sort, sym);
-        self.rt.sort_var_meta.insert(sym, (kind, is_error));
-        sym
+        self.ensure_var_symbol_registered(sort)
     }
 
     /// Build a variable leaf of `sort`. `name` is its interned base-name token and `index` is the owning
@@ -6698,7 +6992,7 @@ impl Engine {
     /// collide with a user operator) and never reaches any printed output.
     pub fn fresh_constant(&mut self, sort: SortId) -> DagId {
         let name = format!("%frozen-{}", self.sig.symbols_iter().count());
-        let sym = self.sig.add_op(name, vec![], sort);
+        let sym = self.sig_mut().add_op(name, vec![], sort);
         self.make_const(sym)
     }
 
@@ -6706,10 +7000,13 @@ impl Engine {
     /// be resolved. Branch hooks install their intrinsic strategy and synthetic sort declarations.
     pub fn set_special(&mut self, sym: SymbolId, op: SpecialOp) {
         assert!(
-            !matches!(&op, SpecialOp::HostFunction(_)),
-            "host functions must be installed through Engine::bind_host_function"
+            !matches!(
+                &op,
+                SpecialOp::HostFunction(_) | SpecialOp::HostEffect(_)
+            ),
+            "host functions and host effects must be installed through dedicated bind methods"
         );
-        self.sig.set_special(sym, op);
+        self.sig_mut().set_special(sym, op);
     }
 
     /// Register an **ACU** operator (`assoc comm`, optionally with a two-sided `id:`). Must be binary;
@@ -6722,7 +7019,7 @@ impl Engine {
         range: SortId,
         identity: Option<SymbolId>,
     ) -> SymbolId {
-        self.sig.add_op_ac(name, domain, range, identity)
+        self.sig_mut().add_op_ac(name, domain, range, identity)
     }
 
     /// Register an **AU** operator (`assoc`, not commutative, optionally with a two-sided `id:`). Must
@@ -6734,7 +7031,7 @@ impl Engine {
         range: SortId,
         identity: Option<SymbolId>,
     ) -> SymbolId {
-        self.sig.add_op_au(name, domain, range, identity)
+        self.sig_mut().add_op_au(name, domain, range, identity)
     }
 
     /// Register a binary **CUI** operator with any non-associative subset of `comm`, `id:`, and `idem`.
@@ -6748,7 +7045,7 @@ impl Engine {
         idem: bool,
         identity: Option<SymbolId>,
     ) -> SymbolId {
-        self.sig
+        self.sig_mut()
             .add_op_cui(name, domain, range, comm, idem, identity)
     }
 
@@ -6759,7 +7056,7 @@ impl Engine {
         domain: Vec<SortId>,
         range: SortId,
     ) -> SymbolId {
-        self.sig.add_op_iter(name, domain, range)
+        self.sig_mut().add_op_iter(name, domain, range)
     }
     pub fn symbol(&self, id: SymbolId) -> &Symbol {
         self.sig.symbol(id)
@@ -6775,7 +7072,8 @@ impl Engine {
         argument_sorts: &[SortId],
     ) -> Option<SymbolId> {
         let exact = self.sig.symbols_iter().find_map(|(id, symbol)| {
-            (symbol.name() == name
+            (symbol.class() != SymbolClass::SortVariable
+                && symbol.name() == name
                 && symbol.arity() == argument_sorts.len()
                 && symbol.decls().iter().any(|decl| {
                     argument_sorts
@@ -6789,7 +7087,8 @@ impl Engine {
             return exact;
         }
         self.sig.symbols_iter().find_map(|(id, symbol)| {
-            if symbol.name() != name
+            if symbol.class() == SymbolClass::SortVariable
+                || symbol.name() != name
                 || symbol.arity() != 2
                 || !matches!(symbol.theory(), Theory::Acu | Theory::Au)
             {
@@ -6812,7 +7111,8 @@ impl Engine {
         let same_kind =
             |actual: SortId, declared: SortId| self.sig.sorts.same_kind(actual, declared);
         let exact = self.sig.symbols_iter().find_map(|(id, symbol)| {
-            (symbol.name() == name
+            (symbol.class() != SymbolClass::SortVariable
+                && symbol.name() == name
                 && symbol.arity() == argument_sorts.len()
                 && symbol.decls().iter().any(|decl| {
                     argument_sorts
@@ -6826,7 +7126,8 @@ impl Engine {
             return exact;
         }
         self.sig.symbols_iter().find_map(|(id, symbol)| {
-            if symbol.name() != name
+            if symbol.class() == SymbolClass::SortVariable
+                || symbol.name() != name
                 || symbol.arity() != 2
                 || !matches!(symbol.theory(), Theory::Acu | Theory::Au)
             {
@@ -6857,7 +7158,8 @@ impl Engine {
     ) -> Option<SymbolId> {
         let range_kind = self.sig.sorts.kind_of(range_sort);
         self.sig.symbols_iter().find_map(|(id, symbol)| {
-            (symbol.name() == name
+            (symbol.class() != SymbolClass::SortVariable
+                && symbol.name() == name
                 && symbol.arity() == argument_sorts.len()
                 && symbol.decls().iter().any(|decl| {
                     self.sig.sorts.kind_of(decl.range) == range_kind
@@ -6875,12 +7177,107 @@ impl Engine {
     pub fn resolve_constant_at_sort(&self, name: &str, sort: SortId) -> Option<SymbolId> {
         let kind = self.sig.sorts.kind_of(sort);
         self.sig.symbols_iter().find_map(|(id, symbol)| {
-            (symbol.name() == name
+            (symbol.class() != SymbolClass::SortVariable
+                && symbol.name() == name
                 && symbol.decls().iter().any(|decl| {
                     decl.domain.is_empty() && self.sig.sorts.kind_of(decl.range) == kind
                 }))
             .then_some(id)
         })
+    }
+
+    /// Hook-free operator resolution used by [`DagEnvelope`](crate::external::DagEnvelope).
+    ///
+    /// Disambiguates ad-hoc overloaded operators by bottom-up argument sorts, expected result sort /
+    /// kind, and structural theory metadata without `META-LEVEL` hooks.
+    pub(crate) fn resolve_envelope_symbol(
+        &self,
+        name: &str,
+        arg_sorts: &[SortId],
+        expected_sort: SortId,
+        expect_iter: bool,
+        expect_oo: [bool; 4],
+        expect_smt_number: bool,
+    ) -> Option<SymbolId> {
+        let expected_kind = self.sig.sorts.kind_of(expected_sort);
+        let meta_ok = |sym: &Symbol, check_oo: bool| {
+            sym.class() != SymbolClass::SortVariable
+                && sym.name() == name
+                && (!expect_iter || sym.theory() == Theory::S)
+                && (!expect_smt_number || sym.is_smt_number())
+                && (!check_oo
+                    || [sym.oo.config, sym.oo.object, sym.oo.message, sym.oo.portal] == expect_oo)
+        };
+        let decl_matches = |id: SymbolId, sym: &Symbol, exact_domain: bool| -> Option<SortId> {
+            if sym.arity() == arg_sorts.len() {
+                if exact_domain {
+                    let computed = self.sig.compute_sort(id, arg_sorts);
+                    if self.sig.sorts.kind_of(computed) == expected_kind
+                        && sym.decls().iter().any(|decl| {
+                            arg_sorts
+                                .iter()
+                                .zip(&decl.domain)
+                                .all(|(&a, &d)| self.sig.sorts.leq(a, d))
+                                && self.sig.sorts.kind_of(decl.range) == expected_kind
+                        })
+                    {
+                        return Some(computed);
+                    }
+                } else if sym.decls().iter().any(|decl| {
+                    self.sig.sorts.kind_of(decl.range) == expected_kind
+                        && arg_sorts
+                            .iter()
+                            .zip(&decl.domain)
+                            .all(|(&a, &d)| self.sig.sorts.same_kind(a, d))
+                }) {
+                    return Some(sym.decls()[0].range);
+                }
+            } else if arg_sorts.len() >= 3
+                && sym.arity() == 2
+                && matches!(sym.theory(), Theory::Acu | Theory::Au)
+            {
+                if exact_domain {
+                    let result = self.sig.compute_sort_fold(id, arg_sorts);
+                    if result != self.sig.sorts.error_sort(expected_kind)
+                        && self.sig.sorts.kind_of(result) == expected_kind
+                    {
+                        return Some(result);
+                    }
+                } else if sym.decls().iter().any(|decl| {
+                    self.sig.sorts.kind_of(decl.range) == expected_kind
+                        && self.sig.sorts.same_kind(arg_sorts[0], decl.domain[0])
+                        && arg_sorts[1..]
+                            .iter()
+                            .all(|&a| self.sig.sorts.same_kind(a, decl.domain[1]))
+                }) {
+                    return Some(sym.decls()[0].range);
+                }
+            }
+            None
+        };
+
+        for (exact_domain, check_oo, check_result_sort) in [
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            if let Some(found) = self.sig.symbols_iter().find_map(|(id, sym)| {
+                if !meta_ok(sym, check_oo) {
+                    return None;
+                }
+                let computed = decl_matches(id, sym, exact_domain)?;
+                if check_result_sort && computed != expected_sort {
+                    return None;
+                }
+                Some(id)
+            }) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     pub fn term_sort(&self, term: &Term) -> SortId {
@@ -6937,7 +7334,7 @@ impl Engine {
     /// Record the base sort (`code == None`) or a classification sort for a
     /// `QuotedIdentifierSymbol` declaration.
     pub fn set_qid_class(&mut self, code: Option<&str>, sort: SortId) {
-        self.sig.set_qid_class(code, sort);
+        self.sig_mut().set_qid_class(code, sort);
     }
 
     // ---- DAG construction ----
@@ -7162,7 +7559,7 @@ impl Engine {
     /// epoch.
     pub fn add_equation(&mut self, eq: Equation) -> u32 {
         self.rank_term_variable_sorts(&[&eq.lhs, &eq.rhs]);
-        self.sig.add_equation(eq)
+        self.sig_mut().add_equation(eq)
     }
 
     /// Register a conditional equation. All fragments must hold; failure resumes the next matcher
@@ -7175,7 +7572,7 @@ impl Engine {
         condition: Vec<ConditionFragment>,
     ) -> u32 {
         self.rank_term_variable_sorts(&[&lhs, &rhs]);
-        self.sig
+        self.sig_mut()
             .add_conditional_equation(lhs, rhs, nr_vars, condition)
     }
 
@@ -7188,7 +7585,8 @@ impl Engine {
         condition: Vec<ConditionFragment>,
     ) -> u32 {
         self.rank_term_variable_sorts(&[&lhs, &rhs]);
-        self.sig.add_owise_equation(lhs, rhs, nr_vars, condition)
+        self.sig_mut()
+            .add_owise_equation(lhs, rhs, nr_vars, condition)
     }
 
     /// Register an executable equation carrying the `[variant]` attribute.
@@ -7201,7 +7599,7 @@ impl Engine {
         owise: bool,
     ) -> u32 {
         self.rank_term_variable_sorts(&[&lhs, &rhs]);
-        self.sig
+        self.sig_mut()
             .add_variant_equation(lhs, rhs, nr_vars, condition, owise)
     }
 
@@ -7270,7 +7668,7 @@ impl Engine {
     /// top-collapsing candidates; sort refinement occurs lazily at reduction normal form.
     pub fn add_membership(&mut self, mb: Membership) -> u32 {
         self.rank_term_variable_sorts(&[&mb.lhs]);
-        self.sig.add_membership(mb)
+        self.sig_mut().add_membership(mb)
     }
 
     /// Register a conditional membership. An empty condition is equivalent to a plain membership.
@@ -7282,7 +7680,7 @@ impl Engine {
         condition: Vec<ConditionFragment>,
     ) -> u32 {
         self.rank_term_variable_sorts(&[&lhs]);
-        self.sig
+        self.sig_mut()
             .add_conditional_membership(lhs, sort, nr_vars, condition)
     }
 
@@ -7290,7 +7688,7 @@ impl Engine {
     /// rewriting and search, never by [`reduce`](Self::reduce).
     pub fn add_rule(&mut self, lhs: Term, rhs: Term, nr_vars: u32) -> u32 {
         self.rank_term_variable_sorts(&[&lhs, &rhs]);
-        self.sig.add_rule(lhs, rhs, nr_vars)
+        self.sig_mut().add_rule(lhs, rhs, nr_vars)
     }
 
     /// Register an executable rule while sharing its source label with frontend trace metadata.
@@ -7302,7 +7700,7 @@ impl Engine {
         label: Option<std::rc::Rc<str>>,
     ) -> u32 {
         self.rank_term_variable_sorts(&[&lhs, &rhs]);
-        self.sig.add_labelled_rule(lhs, rhs, nr_vars, label)
+        self.sig_mut().add_labelled_rule(lhs, rhs, nr_vars, label)
     }
 
     /// Register a conditional rule. It accepts the equation condition fragments plus rewrite fragments
@@ -7315,7 +7713,8 @@ impl Engine {
         condition: Vec<ConditionFragment>,
     ) -> u32 {
         self.rank_term_variable_sorts(&[&lhs, &rhs]);
-        self.sig.add_conditional_rule(lhs, rhs, nr_vars, condition)
+        self.sig_mut()
+            .add_conditional_rule(lhs, rhs, nr_vars, condition)
     }
 
     /// Register a labelled conditional rule.
@@ -7328,7 +7727,7 @@ impl Engine {
         label: Option<std::rc::Rc<str>>,
     ) -> u32 {
         self.rank_term_variable_sorts(&[&lhs, &rhs]);
-        self.sig
+        self.sig_mut()
             .add_labelled_conditional_rule(lhs, rhs, nr_vars, condition, label)
     }
 
@@ -7349,7 +7748,7 @@ impl Engine {
         for &sort in &variable_sorts {
             self.variable_symbol(sort);
         }
-        self.sig
+        self.sig_mut()
             .add_smt_rule(lhs, rhs, variable_sorts, variable_names, condition);
     }
 
@@ -7379,7 +7778,7 @@ impl Engine {
             label,
             nonexec,
         );
-        self.sig.narrowing_rules.push(rule);
+        self.sig_mut().narrowing_rules.push(rule);
         id
     }
 
@@ -7396,7 +7795,7 @@ impl Engine {
                 *slot = rank;
             }
         }
-        for rules in self.sig.rules.values_mut() {
+        for rules in self.sig_mut().rules.values_mut() {
             rules.sort_by_key(|rule| ranks.get(rule.id as usize).copied().unwrap_or(usize::MAX));
         }
     }
@@ -7481,6 +7880,45 @@ impl Engine {
         arrow: Arrow,
         max_depth: Option<u32>,
     ) -> Result<Search, ReducerFault> {
+        self.try_search_with_bounds(initial, goal, nr_vars, such_that, arrow, max_depth, None)
+    }
+
+    /// Begin a search with both optional depth and state-count bounds, panicking on reducer faults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_bounds(
+        &mut self,
+        initial: DagId,
+        goal: Term,
+        nr_vars: u32,
+        such_that: Vec<ConditionFragment>,
+        arrow: Arrow,
+        max_depth: Option<u32>,
+        max_states: Option<usize>,
+    ) -> Search {
+        self.try_search_with_bounds(
+            initial,
+            goal,
+            nr_vars,
+            such_that,
+            arrow,
+            max_depth,
+            max_states,
+        )
+        .unwrap_or_else(|fault| panic!("{fault}"))
+    }
+
+    /// Fallible form of [`search_with_bounds`](Self::search_with_bounds).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_search_with_bounds(
+        &mut self,
+        initial: DagId,
+        goal: Term,
+        nr_vars: u32,
+        such_that: Vec<ConditionFragment>,
+        arrow: Arrow,
+        max_depth: Option<u32>,
+        max_states: Option<usize>,
+    ) -> Result<Search, ReducerFault> {
         self.sig.mark_host_execution();
         let goal = LhsAutomaton::compile(goal, &self.sig);
         // A `such that` condition may contain a rewrite (`=>`) fragment (a nested search), so it compiles
@@ -7490,8 +7928,8 @@ impl Engine {
         // (they stay in the engine counter, read live for state 0's snapshot).
         let reduced = self.try_reduce(initial)?;
         let root = self.root(reduced);
-        Ok(Search::new(
-            root, reduced, goal, nr_vars, such_that, arrow, max_depth,
+        Ok(Search::new_with_bounds(
+            root, reduced, goal, nr_vars, such_that, arrow, max_depth, max_states,
         ))
     }
 
@@ -7765,6 +8203,7 @@ impl Engine {
         //    the same budget and advance the counter.
         let mut g = gas;
         while g > 0 && *remaining != Some(0) {
+            self.rt.tick_step_budget(1)?;
             let fired = match self.rt.try_counter(&self.sig, node) {
                 Some(result) => Some(result),
                 None => self.rewrite_at(node, cursors)?,
@@ -8125,7 +8564,33 @@ impl Engine {
 
     pub(crate) fn restore_semantic_checkpoint(&mut self, checkpoint: SemanticCheckpoint) {
         self.rt.restore_semantic_checkpoint(checkpoint);
-        self.sig.invalidate_normal_forms();
+    }
+
+    /// Install or clear a cooperative step and cancellation budget for subsequent executions.
+    pub fn set_step_budget(&mut self, budget: Option<StepBudget>) {
+        self.rt.step_budget = budget;
+    }
+
+    /// Borrow the active step budget, if configured.
+    pub fn step_budget(&self) -> Option<&StepBudget> {
+        self.rt.step_budget.as_ref()
+    }
+
+    /// Mutably borrow the active step budget, if configured.
+    pub fn step_budget_mut(&mut self) -> Option<&mut StepBudget> {
+        self.rt.step_budget.as_mut()
+    }
+
+    /// Zero `used` steps on the active step budget without changing its limit or cancellation token.
+    pub fn reset_step_budget(&mut self) {
+        if let Some(budget) = self.rt.step_budget.as_mut() {
+            budget.reset();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tick_step_budget(&mut self, steps: u64) -> Result<(), ReducerFault> {
+        self.rt.tick_step_budget(steps)
     }
 
     /// Reset every `counter` built-in operator to zero at the start of a top-level `rewrite`,
@@ -8557,6 +9022,878 @@ impl Engine {
             subproblem,
             subst,
         }
+    }
+
+    /// Decode a `<ticket #id, originalCall>` wrapper node using `schema`.
+    pub fn decode_ticket(&self, node: DagId, schema: &TicketSchema) -> Option<(u64, DagId)> {
+        let NodeTerm::Free { symbol, args } = &self.node(node).term else {
+            return None;
+        };
+        if !schema.is_ticket_symbol(*symbol) || args.len() != 2 {
+            return None;
+        }
+        let id_dag = args[0];
+        let call = args[1];
+        let ticket_id = match schema.id_codec() {
+            TicketIdCodec::Nat { zero, succ } => match &self.node(id_dag).term {
+                NodeTerm::Free { symbol, args } if *symbol == zero && args.is_empty() => 0,
+                NodeTerm::S {
+                    symbol,
+                    count,
+                    arg,
+                } if *symbol == succ
+                    && matches!(
+                        &self.node(*arg).term,
+                        NodeTerm::Free { symbol: z, args } if *z == zero && args.is_empty()
+                    ) =>
+                {
+                    count.to_decimal().parse::<u64>().ok()?
+                }
+                _ => return None,
+            },
+            TicketIdCodec::String(str_sym) => match &self.node(id_dag).term {
+                NodeTerm::Na {
+                    symbol,
+                    value: NaValue::Str(bytes),
+                } if *symbol == str_sym => std::str::from_utf8(bytes).ok()?.parse::<u64>().ok()?,
+                _ => return None,
+            },
+        };
+        Some((ticket_id, call))
+    }
+
+    fn encode_ticket(&mut self, id: u64, call: DagId, schema: &TicketSchema) -> DagId {
+        let kind = self.sig.sorts.kind_of(self.sort_of(call));
+        let ticket_sym = schema
+            .ticket_symbol_for_kind(kind)
+            .expect("TicketSchema has no <ticket> operator registered for call kind");
+        let id_dag = match schema.id_codec() {
+            TicketIdCodec::Nat { zero, succ } => {
+                let z = self.make_const(zero);
+                if id == 0 {
+                    z
+                } else {
+                    self.rt.make_s(&self.sig, succ, Nat::from_u64(id), z)
+                }
+            }
+            TicketIdCodec::String(str_sym) => {
+                self.make_string(str_sym, id.to_string().as_bytes())
+            }
+        };
+        self.make_node(ticket_sym, vec![id_dag, call])
+    }
+
+    /// Walk only the unfrozen spine of `root`, enforcing caller scope constraints and stamping
+    /// ready [`HostEffectSymbol`](SpecialOp::HostEffect) calls as `<ticket #id, originalCall>`.
+    ///
+    /// Preserves $O(|G|)$ traversal over pure shared DAGs while de-aliasing shared effectful nodes
+    /// (including multiplicity `> 1` ACU arguments) so every unfrozen effect occurrence mints a
+    /// distinct ticket. Preserves `reduced_epoch` and exact `DagId`s on untouched subtrees.
+    pub fn stamp_host_effects<V: HostEffectVisitor>(
+        &mut self,
+        root: DagId,
+        schema: &TicketSchema,
+        next_ticket_id: &mut u64,
+        visitor: &mut V,
+        initial_scope: V::Scope,
+    ) -> StampReport {
+        #[derive(Clone, Copy)]
+        struct StampOutcome {
+            dag: DagId,
+            has_ticket: bool,
+            is_pure: bool,
+        }
+
+        enum PositionalTheory {
+            Free,
+            Au,
+            Cui,
+            AcuFrozen,
+        }
+
+        enum StampFrameKind {
+            Positional {
+                theory: PositionalTheory,
+                raw_args: Vec<DagId>,
+                next_idx: usize,
+                rebuilt: Vec<DagId>,
+                changed: bool,
+                has_ticket: bool,
+                all_pure: bool,
+            },
+            Acu {
+                pairs: Vec<(DagId, u32)>,
+                pair_idx: usize,
+                copy_idx: u32,
+                pos_offset: usize,
+                built: Vec<(DagId, u32)>,
+                changed: bool,
+                has_ticket: bool,
+                all_pure: bool,
+            },
+            Iter {
+                count: Nat,
+                arg: DagId,
+            },
+        }
+
+        struct StampFrame<S> {
+            node: DagId,
+            symbol: SymbolId,
+            entry_scope: S,
+            node_scope: S,
+            kind: StampFrameKind,
+        }
+
+        let finish_node = |engine: &mut Engine,
+                           visitor: &mut V,
+                           orig_node: DagId,
+                           current: DagId,
+                           symbol: SymbolId,
+                           changed: bool,
+                           children_have_tickets: bool,
+                           all_children_pure: bool,
+                           entry_scope: V::Scope,
+                           node_scope: V::Scope,
+                           minted: &mut Vec<MintedTicket>,
+                           pure_cache: &mut HashSet<(DagId, V::Scope)>,
+                           next_ticket_id: &mut u64|
+         -> StampOutcome {
+            if let Some(binding) = engine.sig.symbol(symbol).host_effect_binding() {
+                if children_have_tickets {
+                    return StampOutcome {
+                        dag: current,
+                        has_ticket: true,
+                        is_pure: false,
+                    };
+                }
+                let (effect_id, key) = {
+                    let info = engine.sig.host_effect_binding(binding);
+                    let key = engine.sig.host_effect_key(binding).clone();
+                    (info.effect_id, key)
+                };
+                match visitor.visit_effect(engine, current, symbol, effect_id, &key, node_scope) {
+                    EffectDecision::Stamp => {
+                        let id = *next_ticket_id;
+                        *next_ticket_id = id.checked_add(1).expect("ticket id space exhausted");
+                        let ticket = engine.encode_ticket(id, current, schema);
+                        minted.push(MintedTicket {
+                            id,
+                            effect_id,
+                            key,
+                            symbol,
+                            call: current,
+                            ticket,
+                        });
+                        StampOutcome {
+                            dag: ticket,
+                            has_ticket: true,
+                            is_pure: false,
+                        }
+                    }
+                    EffectDecision::Skip => StampOutcome {
+                        dag: current,
+                        has_ticket: false,
+                        is_pure: false,
+                    },
+                    EffectDecision::Replace(replacement) => {
+                        let rep_has_ticket = !engine.live_tickets(replacement, schema).is_empty();
+                        StampOutcome {
+                            dag: replacement,
+                            has_ticket: rep_has_ticket,
+                            is_pure: false,
+                        }
+                    }
+                }
+            } else {
+                let is_pure = !changed && all_children_pure && !children_have_tickets;
+                if is_pure {
+                    pure_cache.insert((orig_node, entry_scope));
+                }
+                StampOutcome {
+                    dag: current,
+                    has_ticket: children_have_tickets,
+                    is_pure,
+                }
+            }
+        };
+
+        let mut minted = Vec::new();
+        let mut pure_cache: HashSet<(DagId, V::Scope)> = HashSet::new();
+        let mut frames: Vec<StampFrame<V::Scope>> = Vec::new();
+        let mut pending_push: Option<(DagId, V::Scope)> = Some((root, initial_scope));
+        let mut last_outcome: Option<StampOutcome> = None;
+
+        loop {
+            if let Some((node, entry_scope)) = pending_push.take() {
+                if pure_cache.contains(&(node, entry_scope)) {
+                    last_outcome = Some(StampOutcome {
+                        dag: node,
+                        has_ticket: false,
+                        is_pure: true,
+                    });
+                    continue;
+                }
+                if self.decode_ticket(node, schema).is_some() {
+                    last_outcome = Some(StampOutcome {
+                        dag: node,
+                        has_ticket: true,
+                        is_pure: false,
+                    });
+                    continue;
+                }
+                let sym = self.node(node).symbol();
+                let all_frozen = self
+                    .sig
+                    .symbol(sym)
+                    .frozen
+                    .as_ref()
+                    .is_some_and(Vec::is_empty);
+                let term_clone = self.rt.dags.get(node).term.clone();
+                match term_clone {
+                    NodeTerm::Na { .. } | NodeTerm::Var { .. } => {
+                        last_outcome = Some(StampOutcome {
+                            dag: node,
+                            has_ticket: false,
+                            is_pure: true,
+                        });
+                    }
+                    _ if all_frozen => {
+                        let node_scope = visitor.enter_scope(self, node, sym, entry_scope);
+                        last_outcome = Some(finish_node(
+                            self,
+                            visitor,
+                            node,
+                            node,
+                            sym,
+                            false,
+                            false,
+                            true,
+                            entry_scope,
+                            node_scope,
+                            &mut minted,
+                            &mut pure_cache,
+                            next_ticket_id,
+                        ));
+                    }
+                    NodeTerm::Free { args, .. } if args.is_empty() => {
+                        let node_scope = visitor.enter_scope(self, node, sym, entry_scope);
+                        last_outcome = Some(finish_node(
+                            self,
+                            visitor,
+                            node,
+                            node,
+                            sym,
+                            false,
+                            false,
+                            true,
+                            entry_scope,
+                            node_scope,
+                            &mut minted,
+                            &mut pure_cache,
+                            next_ticket_id,
+                        ));
+                    }
+                    NodeTerm::Free { args, .. } => {
+                        let node_scope = visitor.enter_scope(self, node, sym, entry_scope);
+                        frames.push(StampFrame {
+                            node,
+                            symbol: sym,
+                            entry_scope,
+                            node_scope,
+                            kind: StampFrameKind::Positional {
+                                theory: PositionalTheory::Free,
+                                rebuilt: Vec::with_capacity(args.len()),
+                                raw_args: args,
+                                next_idx: 0,
+                                changed: false,
+                                has_ticket: false,
+                                all_pure: true,
+                            },
+                        });
+                    }
+                    NodeTerm::Au { args, .. } => {
+                        let node_scope = visitor.enter_scope(self, node, sym, entry_scope);
+                        frames.push(StampFrame {
+                            node,
+                            symbol: sym,
+                            entry_scope,
+                            node_scope,
+                            kind: StampFrameKind::Positional {
+                                theory: PositionalTheory::Au,
+                                rebuilt: Vec::with_capacity(args.len()),
+                                raw_args: args,
+                                next_idx: 0,
+                                changed: false,
+                                has_ticket: false,
+                                all_pure: true,
+                            },
+                        });
+                    }
+                    NodeTerm::Cui { args, .. } => {
+                        let node_scope = visitor.enter_scope(self, node, sym, entry_scope);
+                        frames.push(StampFrame {
+                            node,
+                            symbol: sym,
+                            entry_scope,
+                            node_scope,
+                            kind: StampFrameKind::Positional {
+                                theory: PositionalTheory::Cui,
+                                rebuilt: Vec::with_capacity(args.len()),
+                                raw_args: args,
+                                next_idx: 0,
+                                changed: false,
+                                has_ticket: false,
+                                all_pure: true,
+                            },
+                        });
+                    }
+                    NodeTerm::Acu { args, .. } => {
+                        let node_scope = visitor.enter_scope(self, node, sym, entry_scope);
+                        if self.sig.symbol(sym).frozen.is_some() {
+                            let flat: Vec<DagId> = self.node(node).children().collect();
+                            frames.push(StampFrame {
+                                node,
+                                symbol: sym,
+                                entry_scope,
+                                node_scope,
+                                kind: StampFrameKind::Positional {
+                                    theory: PositionalTheory::AcuFrozen,
+                                    rebuilt: Vec::with_capacity(flat.len()),
+                                    raw_args: flat,
+                                    next_idx: 0,
+                                    changed: false,
+                                    has_ticket: false,
+                                    all_pure: true,
+                                },
+                            });
+                        } else {
+                            frames.push(StampFrame {
+                                node,
+                                symbol: sym,
+                                entry_scope,
+                                node_scope,
+                                kind: StampFrameKind::Acu {
+                                    pairs: args,
+                                    pair_idx: 0,
+                                    copy_idx: 0,
+                                    pos_offset: 0,
+                                    built: Vec::new(),
+                                    changed: false,
+                                    has_ticket: false,
+                                    all_pure: true,
+                                },
+                            });
+                        }
+                    }
+                    NodeTerm::S { count, arg, .. } => {
+                        if self.sig.symbol(sym).is_frozen_arg(0) {
+                            let node_scope = visitor.enter_scope(self, node, sym, entry_scope);
+                            last_outcome = Some(finish_node(
+                                self,
+                                visitor,
+                                node,
+                                node,
+                                sym,
+                                false,
+                                false,
+                                true,
+                                entry_scope,
+                                node_scope,
+                                &mut minted,
+                                &mut pure_cache,
+                                next_ticket_id,
+                            ));
+                        } else {
+                            let node_scope = visitor.enter_scope(self, node, sym, entry_scope);
+                            let child_scope = visitor.child_scope(self, node, sym, 0, node_scope);
+                            frames.push(StampFrame {
+                                node,
+                                symbol: sym,
+                                entry_scope,
+                                node_scope,
+                                kind: StampFrameKind::Iter { count, arg },
+                            });
+                            pending_push = Some((arg, child_scope));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let Some(mut frame) = frames.pop() else {
+                let final_out = last_outcome.expect("root outcome must exist");
+                return StampReport {
+                    root: final_out.dag,
+                    minted,
+                };
+            };
+
+            match &mut frame.kind {
+                StampFrameKind::Positional { .. } => {
+                    let next_child = {
+                        let StampFrameKind::Positional {
+                            raw_args,
+                            next_idx,
+                            rebuilt,
+                            changed,
+                            has_ticket,
+                            all_pure,
+                            ..
+                        } = &mut frame.kind
+                        else {
+                            unreachable!()
+                        };
+                        if let Some(child_out) = last_outcome.take() {
+                            let orig = raw_args[*next_idx - 1];
+                            *has_ticket |= child_out.has_ticket;
+                            *all_pure &= child_out.is_pure;
+                            if child_out.dag != orig {
+                                *changed = true;
+                            }
+                            rebuilt.push(child_out.dag);
+                        }
+                        let mut push_next = None;
+                        while *next_idx < raw_args.len() {
+                            let pos = *next_idx;
+                            let child = raw_args[pos];
+                            if self.sig.symbol(frame.symbol).is_frozen_arg(pos) {
+                                rebuilt.push(child);
+                                *next_idx += 1;
+                                continue;
+                            }
+                            let child_scope = visitor.child_scope(
+                                self,
+                                frame.node,
+                                frame.symbol,
+                                pos,
+                                frame.node_scope,
+                            );
+                            *next_idx += 1;
+                            push_next = Some((child, child_scope));
+                            break;
+                        }
+                        push_next
+                    };
+                    if let Some((child, child_scope)) = next_child {
+                        frames.push(frame);
+                        pending_push = Some((child, child_scope));
+                        continue;
+                    }
+                    let StampFrame {
+                        node,
+                        symbol,
+                        entry_scope,
+                        node_scope,
+                        kind:
+                            StampFrameKind::Positional {
+                                theory,
+                                rebuilt,
+                                changed,
+                                has_ticket,
+                                all_pure,
+                                ..
+                            },
+                    } = frame
+                    else {
+                        unreachable!();
+                    };
+                    let current = if !changed {
+                        node
+                    } else {
+                        match theory {
+                            PositionalTheory::Free => self.make_free(symbol, rebuilt),
+                            PositionalTheory::Au => self.make_au(symbol, rebuilt),
+                            PositionalTheory::Cui => self.make_cui(symbol, rebuilt[0], rebuilt[1]),
+                            PositionalTheory::AcuFrozen => self.make_acu(
+                                symbol,
+                                rebuilt.into_iter().map(|d| (d, 1)).collect(),
+                            ),
+                        }
+                    };
+                    last_outcome = Some(finish_node(
+                        self,
+                        visitor,
+                        node,
+                        current,
+                        symbol,
+                        changed,
+                        has_ticket,
+                        all_pure,
+                        entry_scope,
+                        node_scope,
+                        &mut minted,
+                        &mut pure_cache,
+                        next_ticket_id,
+                    ));
+                }
+                StampFrameKind::Acu {
+                    pairs,
+                    pair_idx,
+                    copy_idx,
+                    pos_offset,
+                    built,
+                    changed,
+                    has_ticket,
+                    all_pure,
+                } => {
+                    if let Some(child_out) = last_outcome.take() {
+                        let (orig_el, mult) = pairs[*pair_idx];
+                        *has_ticket |= child_out.has_ticket;
+                        *all_pure &= child_out.is_pure;
+                        if child_out.dag != orig_el {
+                            *changed = true;
+                        }
+                        if *copy_idx == 0
+                            && mult > 1
+                            && child_out.is_pure
+                            && !child_out.has_ticket
+                            && child_out.dag == orig_el
+                        {
+                            // Pure subtree: preserve canonical multiplicity in O(1).
+                            built.push((orig_el, mult));
+                            *pos_offset += mult as usize;
+                            *pair_idx += 1;
+                            *copy_idx = 0;
+                        } else {
+                            built.push((child_out.dag, 1));
+                            *copy_idx += 1;
+                            if *copy_idx >= mult {
+                                *pos_offset += mult as usize;
+                                *pair_idx += 1;
+                                *copy_idx = 0;
+                            }
+                        }
+                    }
+                    if *pair_idx < pairs.len() {
+                        let (el, _mult) = pairs[*pair_idx];
+                        let pos = *pos_offset + *copy_idx as usize;
+                        let child_scope = visitor.child_scope(
+                            self,
+                            frame.node,
+                            frame.symbol,
+                            pos,
+                            frame.node_scope,
+                        );
+                        frames.push(frame);
+                        pending_push = Some((el, child_scope));
+                        continue;
+                    }
+                    let StampFrame {
+                        node,
+                        symbol,
+                        entry_scope,
+                        node_scope,
+                        kind:
+                            StampFrameKind::Acu {
+                                built,
+                                changed,
+                                has_ticket,
+                                all_pure,
+                                ..
+                            },
+                    } = frame
+                    else {
+                        unreachable!();
+                    };
+                    let current = if !changed {
+                        node
+                    } else {
+                        self.make_acu(symbol, built)
+                    };
+                    last_outcome = Some(finish_node(
+                        self,
+                        visitor,
+                        node,
+                        current,
+                        symbol,
+                        changed,
+                        has_ticket,
+                        all_pure,
+                        entry_scope,
+                        node_scope,
+                        &mut minted,
+                        &mut pure_cache,
+                        next_ticket_id,
+                    ));
+                }
+                StampFrameKind::Iter { .. } => {
+                    let child_out = last_outcome.take().expect("iter child outcome");
+                    let StampFrame {
+                        node,
+                        symbol,
+                        entry_scope,
+                        node_scope,
+                        kind: StampFrameKind::Iter { count, arg },
+                    } = frame
+                    else {
+                        unreachable!();
+                    };
+                    let changed = child_out.dag != arg;
+                    let current = if !changed {
+                        node
+                    } else {
+                        self.rt.make_s(&self.sig, symbol, count, child_out.dag)
+                    };
+                    last_outcome = Some(finish_node(
+                        self,
+                        visitor,
+                        node,
+                        current,
+                        symbol,
+                        changed,
+                        child_out.has_ticket,
+                        child_out.is_pure,
+                        entry_scope,
+                        node_scope,
+                        &mut minted,
+                        &mut pure_cache,
+                        next_ticket_id,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Substitute completed `<ticket #id, originalCall>` wrappers along the unfrozen spine while
+    /// leaving in-flight tickets, `originalCall` interiors, frozen arguments, and untouched
+    /// subtrees (`reduced_epoch` / `DagId` sharing) intact.
+    pub fn substitute_tickets(
+        &mut self,
+        root: DagId,
+        schema: &TicketSchema,
+        resolutions: &HashMap<u64, DagId>,
+    ) -> DagId {
+        if resolutions.is_empty() {
+            return root;
+        }
+        let mut memo: HashMap<DagId, DagId> = HashMap::new();
+        let mut work: Vec<(DagId, bool)> = vec![(root, false)];
+        while let Some((id, expanded)) = work.pop() {
+            if memo.contains_key(&id) {
+                continue;
+            }
+            if let Some((ticket_id, _)) = self.decode_ticket(id, schema) {
+                let resolved = resolutions.get(&ticket_id).copied().unwrap_or(id);
+                memo.insert(id, resolved);
+                continue;
+            }
+            let sym = self.node(id).symbol();
+            let all_frozen = self
+                .sig
+                .symbol(sym)
+                .frozen
+                .as_ref()
+                .is_some_and(Vec::is_empty);
+            if all_frozen {
+                memo.insert(id, id);
+                continue;
+            }
+            if !expanded {
+                match &self.node(id).term {
+                    NodeTerm::Na { .. } | NodeTerm::Var { .. } => {
+                        memo.insert(id, id);
+                    }
+                    NodeTerm::Free { args, .. }
+                    | NodeTerm::Au { args, .. }
+                    | NodeTerm::Cui { args, .. } => {
+                        let unfrozen: Vec<DagId> = args
+                            .iter()
+                            .enumerate()
+                            .filter(|&(pos, _)| !self.sig.symbol(sym).is_frozen_arg(pos))
+                            .map(|(_, &child)| child)
+                            .collect();
+                        if unfrozen.is_empty() {
+                            memo.insert(id, id);
+                        } else {
+                            work.push((id, true));
+                            work.extend(unfrozen.into_iter().rev().map(|c| (c, false)));
+                        }
+                    }
+                    NodeTerm::Acu { args, .. } => {
+                        if self.sig.symbol(sym).frozen.is_some() {
+                            let unfrozen: Vec<DagId> = self
+                                .node(id)
+                                .children()
+                                .enumerate()
+                                .filter(|&(pos, _)| !self.sig.symbol(sym).is_frozen_arg(pos))
+                                .map(|(_, c)| c)
+                                .collect();
+                            if unfrozen.is_empty() {
+                                memo.insert(id, id);
+                            } else {
+                                work.push((id, true));
+                                work.extend(unfrozen.into_iter().rev().map(|c| (c, false)));
+                            }
+                        } else if args.is_empty() {
+                            memo.insert(id, id);
+                        } else {
+                            let children: Vec<DagId> = args.iter().map(|&(c, _)| c).collect();
+                            work.push((id, true));
+                            work.extend(children.into_iter().rev().map(|c| (c, false)));
+                        }
+                    }
+                    NodeTerm::S { arg, .. } => {
+                        if self.sig.symbol(sym).is_frozen_arg(0) {
+                            memo.insert(id, id);
+                        } else {
+                            let arg = *arg;
+                            work.push((id, true));
+                            work.push((arg, false));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let term_clone = self.rt.dags.get(id).term.clone();
+            let rebuilt = match term_clone {
+                NodeTerm::Na { .. } | NodeTerm::Var { .. } => id,
+                NodeTerm::Free { args, .. } | NodeTerm::Au { args, .. } | NodeTerm::Cui { args, .. } => {
+                    let mut changed = false;
+                    let new_args: Vec<DagId> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(pos, &child)| {
+                            if self.sig.symbol(sym).is_frozen_arg(pos) {
+                                child
+                            } else {
+                                let mapped = memo[&child];
+                                if mapped != child {
+                                    changed = true;
+                                }
+                                mapped
+                            }
+                        })
+                        .collect();
+                    if !changed {
+                        id
+                    } else {
+                        match self.sig.symbol(sym).theory() {
+                            Theory::Free => self.make_free(sym, new_args),
+                            Theory::Au => self.make_au(sym, new_args),
+                            Theory::Cui => self.make_cui(sym, new_args[0], new_args[1]),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                NodeTerm::Acu { args, .. } => {
+                    if self.sig.symbol(sym).frozen.is_some() {
+                        let mut changed = false;
+                        let new_args: Vec<(DagId, u32)> = self
+                            .node(id)
+                            .children()
+                            .enumerate()
+                            .map(|(pos, child)| {
+                                if self.sig.symbol(sym).is_frozen_arg(pos) {
+                                    (child, 1)
+                                } else {
+                                    let mapped = memo[&child];
+                                    if mapped != child {
+                                        changed = true;
+                                    }
+                                    (mapped, 1)
+                                }
+                            })
+                            .collect();
+                        if !changed {
+                            id
+                        } else {
+                            self.make_acu(sym, new_args)
+                        }
+                    } else {
+                        let mut changed = false;
+                        let new_args: Vec<(DagId, u32)> = args
+                            .into_iter()
+                            .map(|(child, mult)| {
+                                let mapped = memo[&child];
+                                if mapped != child {
+                                    changed = true;
+                                }
+                                (mapped, mult)
+                            })
+                            .collect();
+                        if !changed {
+                            id
+                        } else {
+                            self.make_acu(sym, new_args)
+                        }
+                    }
+                }
+                NodeTerm::S { count, arg, .. } => {
+                    let mapped = memo[&arg];
+                    if mapped == arg {
+                        id
+                    } else {
+                        self.rt.make_s(&self.sig, sym, count, mapped)
+                    }
+                }
+            };
+            memo.insert(id, rebuilt);
+        }
+        memo[&root]
+    }
+
+    /// Collect all live ticket IDs reachable along the unfrozen spine of `root` in left-to-right
+    /// order, stopping at ticket boundaries without descending into `originalCall`.
+    pub fn live_tickets(&self, root: DagId, schema: &TicketSchema) -> Vec<u64> {
+        let mut visited: HashSet<DagId> = HashSet::new();
+        let mut seen_ids: HashSet<u64> = HashSet::new();
+        let mut out: Vec<u64> = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some((ticket_id, _)) = self.decode_ticket(id, schema) {
+                if seen_ids.insert(ticket_id) {
+                    out.push(ticket_id);
+                }
+                continue;
+            }
+            let sym = self.node(id).symbol();
+            let all_frozen = self
+                .sig
+                .symbol(sym)
+                .frozen
+                .as_ref()
+                .is_some_and(Vec::is_empty);
+            if all_frozen {
+                continue;
+            }
+            match &self.node(id).term {
+                NodeTerm::Na { .. } | NodeTerm::Var { .. } => {}
+                NodeTerm::Free { args, .. }
+                | NodeTerm::Au { args, .. }
+                | NodeTerm::Cui { args, .. } => {
+                    for (pos, &child) in args.iter().enumerate().rev() {
+                        if !self.sig.symbol(sym).is_frozen_arg(pos) {
+                            stack.push(child);
+                        }
+                    }
+                }
+                NodeTerm::Acu { args, .. } => {
+                    if self.sig.symbol(sym).frozen.is_some() {
+                        let children: Vec<DagId> = self.node(id).children().collect();
+                        for (pos, child) in children.into_iter().enumerate().rev() {
+                            if !self.sig.symbol(sym).is_frozen_arg(pos) {
+                                stack.push(child);
+                            }
+                        }
+                    } else {
+                        for &(child, _) in args.iter().rev() {
+                            stack.push(child);
+                        }
+                    }
+                }
+                NodeTerm::S { arg, .. } => {
+                    if !self.sig.symbol(sym).is_frozen_arg(0) {
+                        stack.push(*arg);
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

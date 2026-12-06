@@ -655,6 +655,7 @@ impl UnifyProblem {
                 }
                 order[local as usize]
             };
+            env.e.rank_variable_sorts(&mut [new_sort]);
             subst[fv.slot] = Some(env.e.make_var(new_sort, fv.name, fv.slot as u32));
         }
 

@@ -25,8 +25,8 @@ impl Runtime {
         descent: &mut dyn crate::descent::DescentOps,
     ) -> Result<Option<DagId>, ReducerFault> {
         Ok(match op {
-            // Strict host functions are dispatched by the fallible top-rewrite path.
-            SpecialOp::HostFunction(_) => None,
+            // Strict host functions and transition-level host effects do not reduce here.
+            SpecialOp::HostFunction(_) | SpecialOp::HostEffect(_) => None,
             SpecialOp::Equality { eq, neq } => self.reduce_equality(sig, id, *eq, *neq),
             SpecialOp::DecomposeEquality {
                 eq,

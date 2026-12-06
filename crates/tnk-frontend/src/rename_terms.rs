@@ -53,7 +53,9 @@ fn build_syntax_module(
             .special
             .as_ref()
             .and_then(|special| special.id_hook.as_ref())
-            .is_some_and(|(class, _)| class == "HostFunctionSymbol");
+            .is_some_and(|(class, _)| {
+                matches!(class.as_str(), "HostFunctionSymbol" | "HostEffectSymbol")
+            });
         if is_host {
             // Renaming needs only the pre-transform grammar. Capability validation and attachment happen
             // once, when the transformed module is built for execution.

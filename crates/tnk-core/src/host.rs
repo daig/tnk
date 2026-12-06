@@ -15,6 +15,17 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+/// Check whether `value` matches the canonical dot-separated host key grammar.
+pub(crate) fn is_valid_host_key(value: &str) -> bool {
+    let valid_segment = |segment: &str| {
+        let mut bytes = segment.bytes();
+        matches!(bytes.next(), Some(b'a'..=b'z'))
+            && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            && !segment.ends_with('-')
+    };
+    value.contains('.') && value.split('.').all(valid_segment)
+}
+
 /// A validated, canonical host-function registry key.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostFunctionKey(Arc<str>);
@@ -26,14 +37,7 @@ impl HostFunctionKey {
     /// contains only lowercase ASCII letters, digits, and interior `-`, and never ends in `-`.
     pub fn parse(value: impl AsRef<str>) -> Result<Self, HostFunctionRegistrationError> {
         let value = value.as_ref();
-        let valid_segment = |segment: &str| {
-            let mut bytes = segment.bytes();
-            matches!(bytes.next(), Some(b'a'..=b'z'))
-                && bytes
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-                && !segment.ends_with('-')
-        };
-        if !value.contains('.') || !value.split('.').all(valid_segment) {
+        if !is_valid_host_key(value) {
             return Err(HostFunctionRegistrationError::InvalidKey(value.to_string()));
         }
         Ok(Self(Arc::from(value)))
@@ -294,9 +298,23 @@ impl StrictReducerDescriptorBuilder {
     }
 }
 
-/// A reducer implementation failure, distinct from an ordinary domain decline.
+/// Classification of an execution abort surfaced through [`ReducerFault`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FaultKind {
+    /// A strict host reducer reported an implementation or contract fault.
+    Reducer,
+    /// A cooperative execution step budget was exhausted.
+    StepBudgetExceeded { used: u64, limit: Option<u64> },
+    /// A cooperative state-space limit was exceeded (for example during LTL model checking).
+    StateLimitExceeded { explored: usize, limit: usize },
+    /// A cooperative cancellation token was signalled.
+    Cancelled,
+}
+
+/// A reducer or cooperative-budget failure, distinct from an ordinary domain decline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReducerFault {
+    kind: FaultKind,
     key: Option<HostFunctionKey>,
     message: Arc<str>,
 }
@@ -304,9 +322,57 @@ pub struct ReducerFault {
 impl ReducerFault {
     pub fn new(message: impl Into<Arc<str>>) -> Self {
         Self {
+            kind: FaultKind::Reducer,
             key: None,
             message: message.into(),
         }
+    }
+
+    /// Construct a fault indicating cooperative step-budget exhaustion.
+    pub fn step_budget_exceeded(used: u64, limit: Option<u64>) -> Self {
+        let message = match limit {
+            Some(limit) => format!("step budget exceeded ({used} >= {limit})"),
+            None => format!("step budget exceeded after {used} steps"),
+        };
+        Self {
+            kind: FaultKind::StepBudgetExceeded { used, limit },
+            key: None,
+            message: Arc::from(message),
+        }
+    }
+
+    /// Construct a fault indicating a state-space exploration cap was reached.
+    pub fn state_limit_exceeded(explored: usize, limit: usize) -> Self {
+        Self {
+            kind: FaultKind::StateLimitExceeded { explored, limit },
+            key: None,
+            message: Arc::from(format!("state limit exceeded ({explored} >= {limit})")),
+        }
+    }
+
+    /// Construct a fault indicating cooperative cancellation.
+    pub fn cancelled() -> Self {
+        Self {
+            kind: FaultKind::Cancelled,
+            key: None,
+            message: Arc::from("execution cancelled"),
+        }
+    }
+
+    pub fn kind(&self) -> &FaultKind {
+        &self.kind
+    }
+
+    pub fn is_step_budget_exceeded(&self) -> bool {
+        matches!(self.kind, FaultKind::StepBudgetExceeded { .. })
+    }
+
+    pub fn is_state_limit_exceeded(&self) -> bool {
+        matches!(self.kind, FaultKind::StateLimitExceeded { .. })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self.kind, FaultKind::Cancelled)
     }
 
     pub fn key(&self) -> Option<&HostFunctionKey> {
@@ -1432,6 +1498,13 @@ pub(crate) fn strict_call<'ctx>(
         hooks: ScopedHostHooks::new(hooks),
     }
 }
+
+pub use crate::effect::{
+    EffectDecision, HostEffectBindingError, HostEffectBindingId, HostEffectCatalog,
+    HostEffectCatalogBuilder, HostEffectDescriptor, HostEffectId, HostEffectKey,
+    HostEffectRegistrationError, HostEffectVisitor, MintedTicket, StampReport, StepBudget,
+    TicketIdCodec, TicketSchema,
+};
 
 pub(crate) fn built_id(result: BuiltDag<'_>) -> DagId {
     result.0.id

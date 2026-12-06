@@ -12,8 +12,11 @@ use crate::grammar::build::build_grammar;
 use crate::grammar::{Action, GSym, Nt, NtType, Terminal};
 use crate::lex::{Frag, Interner, TokKind, Token, tokenize};
 use crate::oo_complete;
-use crate::pretty::{print_pretty, print_pretty_with_variables, print_term};
-use crate::sig::build_sig::build_module_with_host_functions;
+use crate::pretty::{
+    print_pretty, print_pretty_with_engine, print_pretty_with_variables, print_raw_with_engine,
+    print_term,
+};
+use crate::sig::build_sig::build_module_with_host_catalogs;
 use crate::sig::syntax::{BuiltModule, EqTrace, MbTrace, RlTrace};
 use crate::surface::ast::{Command, Diagnostic, PreModule, SearchArrow, Source, Statement};
 use crate::surface::parser::Parser;
@@ -21,7 +24,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use tnk_core::dag::DagId;
-use tnk_core::engine::MatchedPortion;
+use tnk_core::effect::HostEffectCatalog;
+use tnk_core::engine::{Engine, MatchedPortion};
 use tnk_core::host::{HostFunctionCatalog, ReducerFault};
 use tnk_core::rewrite::Rewriting;
 use tnk_core::search::{Arrow, Search};
@@ -87,6 +91,72 @@ impl LoadedModule {
         self.smt_rewrite_valid =
             self.built.engine.valid_for_smt_rewriting() && !has_regular_collapse_axiom(pm);
     }
+
+    /// Spawn a child [`Engine`] sharing this compiled module's `Rc<Signature>` with an empty runtime
+    /// and reusing its compiled grammar and syntax tables (zero Earley/signature rebuild).
+    pub fn fork_engine(&self) -> Engine {
+        self.built.engine.fork_empty_runtime()
+    }
+
+    /// Spawn a child [`Engine`] sharing this compiled module's `Rc<Signature>` and eagerly loading any
+    /// compound identity DAGs into the child runtime.
+    pub fn try_fork_engine(&self) -> Result<Engine, ReducerFault> {
+        self.built.engine.try_fork_runtime()
+    }
+
+    /// Parse a surface command term against this module's shared [`CompiledGrammar`].
+    pub fn parse_command_term<'a>(
+        &self,
+        i: &Interner,
+        tokens: &'a [Token],
+    ) -> Result<ParsedCommandTerm<'a>, String> {
+        parse_command_term(self, i, tokens)
+    }
+
+    /// Instantiate a parsed ground command term directly into `engine` (for example a forked child
+    /// engine) without rebuilding grammars or mutating `self.built`.
+    pub fn build_command_dag_into(
+        &self,
+        engine: &mut Engine,
+        i: &Interner,
+        term: &ParsedCommandTerm<'_>,
+    ) -> Result<DagId, String> {
+        if tree_has_var(term.tree(), &self.grammar) {
+            return Err(
+                "forked child engine cannot allocate pseudo-variable operators on shared signature"
+                    .to_string(),
+            );
+        }
+        engine.reset_rewrites();
+        engine.begin_dedup();
+        let dag = build_dag(
+            term.tree(),
+            &self.grammar,
+            engine,
+            self.built.nat_zero,
+            self.built.nat_succ,
+            term.tokens(),
+            i,
+        );
+        engine.end_dedup();
+        dag
+    }
+
+    /// Format a DAG living inside `engine` using this module's immutable syntax tables.
+    pub fn print_raw_with_engine(&self, engine: &Engine, i: &Interner, d: DagId) -> String {
+        print_raw_with_engine(&self.built, engine, i, d)
+    }
+
+    /// Format a DAG living inside `engine` for display using this module's immutable syntax tables.
+    pub fn print_pretty_with_engine(
+        &self,
+        engine: &Engine,
+        i: &Interner,
+        d: DagId,
+        color: bool,
+    ) -> String {
+        print_pretty_with_engine(&self.built, engine, i, d, color)
+    }
 }
 
 fn has_regular_collapse_axiom(pm: &PreModule) -> bool {
@@ -122,7 +192,22 @@ pub fn build_loaded_module_with_host_functions(
     interner: &mut Interner,
     host_functions: &HostFunctionCatalog,
 ) -> Result<LoadedModule, String> {
-    try_build_loaded_module_with_host_functions(pm, interner, host_functions)
+    build_loaded_module_with_host_catalogs(
+        pm,
+        interner,
+        host_functions,
+        &HostEffectCatalog::default(),
+    )
+}
+
+/// Build one import-free module against both strict-reducer and host-effect capability catalogs.
+pub fn build_loaded_module_with_host_catalogs(
+    pm: &PreModule,
+    interner: &mut Interner,
+    host_functions: &HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
+) -> Result<LoadedModule, String> {
+    try_build_loaded_module_with_host_catalogs(pm, interner, host_functions, host_effects)
         .map_err(|error| error.to_string())
 }
 
@@ -139,10 +224,26 @@ pub fn try_build_loaded_module_with_host_functions(
     interner: &mut Interner,
     host_functions: &HostFunctionCatalog,
 ) -> Result<LoadedModule, LoadedModuleBuildError> {
-    try_build_loaded_module_with_host_functions_and_inline_statements(
+    try_build_loaded_module_with_host_catalogs(
         pm,
         interner,
         host_functions,
+        &HostEffectCatalog::default(),
+    )
+}
+
+/// Typed configured module build accepting both strict-reducer and host-effect catalogs.
+pub fn try_build_loaded_module_with_host_catalogs(
+    pm: &PreModule,
+    interner: &mut Interner,
+    host_functions: &HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
+) -> Result<LoadedModule, LoadedModuleBuildError> {
+    try_build_loaded_module_with_host_catalogs_and_inline_statements(
+        pm,
+        interner,
+        host_functions,
+        host_effects,
         |_, _| Ok(()),
     )
 }
@@ -162,10 +263,11 @@ pub fn build_loaded_module_with_host_functions_and_inline_statements<F>(
 where
     F: FnOnce(&mut BuiltModule, &mut Interner) -> Result<(), String>,
 {
-    try_build_loaded_module_with_host_functions_and_inline_statements(
+    try_build_loaded_module_with_host_catalogs_and_inline_statements(
         pm,
         interner,
         host_functions,
+        &HostEffectCatalog::default(),
         |built, interner| {
             install_inline_statements(built, interner).map_err(LoadedModuleBuildError::Invalid)
         },
@@ -184,17 +286,39 @@ pub fn try_build_loaded_module_with_host_functions_and_inline_statements<F>(
 where
     F: FnOnce(&mut BuiltModule, &mut Interner) -> Result<(), LoadedModuleBuildError>,
 {
-    let mut built = build_module_with_host_functions(pm, interner, host_functions)?;
+    try_build_loaded_module_with_host_catalogs_and_inline_statements(
+        pm,
+        interner,
+        host_functions,
+        &HostEffectCatalog::default(),
+        install_inline_statements,
+    )
+}
+
+/// Typed form accepting both strict-reducer and host-effect capability catalogs.
+pub fn try_build_loaded_module_with_host_catalogs_and_inline_statements<F>(
+    pm: &PreModule,
+    interner: &mut Interner,
+    host_functions: &HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
+    install_inline_statements: F,
+) -> Result<LoadedModule, LoadedModuleBuildError>
+where
+    F: FnOnce(&mut BuiltModule, &mut Interner) -> Result<(), LoadedModuleBuildError>,
+{
+    let mut built =
+        build_module_with_host_catalogs(pm, interner, host_functions, host_effects)?;
     let grammar = CompiledGrammar::compile(&build_grammar(&built, interner));
     install_identities(&mut built, &grammar, interner)?;
     let diagnostics = load_statements_before_host_bindings(pm, &mut built, &grammar, interner)?;
     install_inline_statements(&mut built, interner)?;
-    bind_pending_host_functions(&mut built)?;
+    bind_pending_host_bindings(&mut built)?;
     normalize_narrowing_traces(&mut built, interner).map_err(LoadedModuleBuildError::Reducer)?;
     built
         .engine
         .try_prepare_identities()
         .map_err(LoadedModuleBuildError::Reducer)?;
+    built.engine.prepare_var_symbols();
     let smt_rewrite_valid =
         built.engine.valid_for_smt_rewriting() && !has_regular_collapse_axiom(pm);
     Ok(LoadedModule {
@@ -216,12 +340,13 @@ pub fn build_loaded_module_homed<'m>(
     home_mod: &dyn Fn(&str) -> Option<&'m LoadedModule>,
     interner: &mut Interner,
 ) -> Result<LoadedModule, String> {
-    build_loaded_module_homed_with_host_functions(
+    build_loaded_module_homed_with_host_catalogs(
         pm,
         homes,
         home_mod,
         interner,
         &HostFunctionCatalog::default(),
+        &HostEffectCatalog::default(),
     )
 }
 
@@ -233,12 +358,32 @@ pub fn build_loaded_module_homed_with_host_functions<'m>(
     interner: &mut Interner,
     host_functions: &HostFunctionCatalog,
 ) -> Result<LoadedModule, String> {
-    build_loaded_module_homed_traced_with_host_functions(
+    build_loaded_module_homed_with_host_catalogs(
         pm,
         homes,
         home_mod,
         interner,
         host_functions,
+        &HostEffectCatalog::default(),
+    )
+}
+
+/// Build one flattened module with home-grammar fallback and both strict-reducer and host-effect catalogs.
+pub fn build_loaded_module_homed_with_host_catalogs<'m>(
+    pm: &PreModule,
+    homes: &[Option<String>],
+    home_mod: &dyn Fn(&str) -> Option<&'m LoadedModule>,
+    interner: &mut Interner,
+    host_functions: &HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
+) -> Result<LoadedModule, String> {
+    build_loaded_module_homed_traced_with_host_catalogs(
+        pm,
+        homes,
+        home_mod,
+        interner,
+        host_functions,
+        host_effects,
     )
     .map(|(loaded, _)| loaded)
 }
@@ -252,12 +397,13 @@ pub fn build_loaded_module_homed_traced<'m>(
     home_mod: &dyn Fn(&str) -> Option<&'m LoadedModule>,
     interner: &mut Interner,
 ) -> Result<(LoadedModule, Vec<Option<StatementTraceRef>>), String> {
-    build_loaded_module_homed_traced_with_host_functions(
+    build_loaded_module_homed_traced_with_host_catalogs(
         pm,
         homes,
         home_mod,
         interner,
         &HostFunctionCatalog::default(),
+        &HostEffectCatalog::default(),
     )
 }
 
@@ -271,12 +417,32 @@ pub fn build_loaded_module_homed_traced_with_host_functions<'m>(
     interner: &mut Interner,
     host_functions: &HostFunctionCatalog,
 ) -> Result<(LoadedModule, Vec<Option<StatementTraceRef>>), String> {
-    try_build_loaded_module_homed_traced_with_host_functions(
+    build_loaded_module_homed_traced_with_host_catalogs(
         pm,
         homes,
         home_mod,
         interner,
         host_functions,
+        &HostEffectCatalog::default(),
+    )
+}
+
+/// Build one flattened module with statement tracing and both strict-reducer and host-effect catalogs.
+pub fn build_loaded_module_homed_traced_with_host_catalogs<'m>(
+    pm: &PreModule,
+    homes: &[Option<String>],
+    home_mod: &dyn Fn(&str) -> Option<&'m LoadedModule>,
+    interner: &mut Interner,
+    host_functions: &HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
+) -> Result<(LoadedModule, Vec<Option<StatementTraceRef>>), String> {
+    try_build_loaded_module_homed_traced_with_host_catalogs(
+        pm,
+        homes,
+        home_mod,
+        interner,
+        host_functions,
+        host_effects,
     )
     .map_err(|error| error.to_string())
 }
@@ -299,7 +465,27 @@ pub fn try_build_loaded_module_homed_traced_with_host_functions<'m>(
     interner: &mut Interner,
     host_functions: &HostFunctionCatalog,
 ) -> Result<(LoadedModule, Vec<Option<StatementTraceRef>>), LoadedModuleBuildError> {
-    let mut built = build_module_with_host_functions(pm, interner, host_functions)?;
+    try_build_loaded_module_homed_traced_with_host_catalogs(
+        pm,
+        homes,
+        home_mod,
+        interner,
+        host_functions,
+        &HostEffectCatalog::default(),
+    )
+}
+
+/// Typed homed configured build accepting both strict-reducer and host-effect catalogs.
+pub fn try_build_loaded_module_homed_traced_with_host_catalogs<'m>(
+    pm: &PreModule,
+    homes: &[Option<String>],
+    home_mod: &dyn Fn(&str) -> Option<&'m LoadedModule>,
+    interner: &mut Interner,
+    host_functions: &HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
+) -> Result<(LoadedModule, Vec<Option<StatementTraceRef>>), LoadedModuleBuildError> {
+    let mut built =
+        build_module_with_host_catalogs(pm, interner, host_functions, host_effects)?;
     let grammar = CompiledGrammar::compile(&build_grammar(&built, interner));
     install_identities(&mut built, &grammar, interner)?;
     let (trace_refs, diagnostics) =
@@ -309,6 +495,7 @@ pub fn try_build_loaded_module_homed_traced_with_host_functions<'m>(
         .engine
         .try_prepare_identities()
         .map_err(LoadedModuleBuildError::Reducer)?;
+    built.engine.prepare_var_symbols();
     let strategy_grammars = pm
         .strat_defs
         .iter()
@@ -457,6 +644,15 @@ pub fn load_source_with_host_functions(
     src: &str,
     host_functions: &HostFunctionCatalog,
 ) -> Result<Loaded, String> {
+    load_source_with_host_catalogs(src, host_functions, &HostEffectCatalog::default())
+}
+
+/// Parse and build import-free source against both strict-reducer and host-effect capability catalogs.
+pub fn load_source_with_host_catalogs(
+    src: &str,
+    host_functions: &HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
+) -> Result<Loaded, String> {
     let mut interner = Interner::new();
     let toks = tokenize(src, &mut interner);
     // The frontend loader is import-free and view-free (the module system, `tnk-modules`, handles both);
@@ -475,10 +671,11 @@ pub fn load_source_with_host_functions(
                 pm.name
             ));
         }
-        modules.push(build_loaded_module_with_host_functions(
+        modules.push(build_loaded_module_with_host_catalogs(
             pm,
             &mut interner,
             host_functions,
+            host_effects,
         )?);
     }
     Ok(Loaded {
@@ -532,10 +729,15 @@ fn load_statements_before_host_bindings(
         .map(|(_, diagnostics)| diagnostics)
 }
 
-fn bind_pending_host_functions(m: &mut BuiltModule) -> Result<(), String> {
+fn bind_pending_host_bindings(m: &mut BuiltModule) -> Result<(), String> {
     for binding in std::mem::take(&mut m.pending_host_bindings) {
         m.engine
             .bind_host_function(binding.symbol, &binding.key, binding.hooks)
+            .map_err(|error| error.to_string())?;
+    }
+    for binding in std::mem::take(&mut m.pending_host_effect_bindings) {
+        m.engine
+            .bind_host_effect(binding.symbol, &binding.key)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -559,7 +761,7 @@ pub fn load_statements_homed<'m>(
     i: &Interner,
 ) -> Result<(Vec<Option<StatementTraceRef>>, Vec<Diagnostic>), String> {
     let result = load_statements_homed_before_host_bindings(pm, m, g, homes, home_mod, i)?;
-    bind_pending_host_functions(m)?;
+    bind_pending_host_bindings(m)?;
     Ok(result)
 }
 

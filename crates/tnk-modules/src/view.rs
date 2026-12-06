@@ -7,7 +7,10 @@
 use std::collections::{HashMap, HashSet};
 use tnk_core::sort::SortId;
 use tnk_frontend::lex::{Interner, Token};
-use tnk_frontend::load::{build_loaded_module_with_host_functions, build_logic_command_parses};
+use tnk_core::effect::HostEffectCatalog;
+use tnk_frontend::load::{
+    build_loaded_module_with_host_catalogs, build_logic_command_parses,
+};
 use tnk_frontend::sig::syntax::{BuiltModule, OpProfile};
 use tnk_frontend::surface::ast::{ModuleExpr, OpMap, VarDecl, ViewDecl};
 use tnk_frontend::surface::sort_spelling::{kind_components, kind_representative};
@@ -234,6 +237,25 @@ pub fn validate_view_with_host_functions(
     interner: &mut Interner,
     host_functions: &tnk_core::host::HostFunctionCatalog,
 ) -> Result<(), String> {
+    validate_view_with_host_catalogs(
+        v,
+        db,
+        views,
+        interner,
+        host_functions,
+        &HostEffectCatalog::default(),
+    )
+}
+
+/// Validate a view while resolving strict-reducer and host-effect attachments against the catalogs.
+pub fn validate_view_with_host_catalogs(
+    v: &ViewDecl,
+    db: &ModuleDb,
+    views: &ViewDb,
+    interner: &mut Interner,
+    host_functions: &tnk_core::host::HostFunctionCatalog,
+    host_effects: &HostEffectCatalog,
+) -> Result<(), String> {
     let from_name = expr_base_name(&v.from)?;
     let to_name = expr_base_name(&v.to)?;
 
@@ -297,9 +319,20 @@ pub fn validate_view_with_host_functions(
         sort_image.insert(source.clone(), target.to_string());
     }
 
-    let source =
-        build_loaded_module_with_host_functions(&from_flat, interner, host_functions)?.built;
-    let target = build_loaded_module_with_host_functions(&to_flat, interner, host_functions)?.built;
+    let source = build_loaded_module_with_host_catalogs(
+        &from_flat,
+        interner,
+        host_functions,
+        host_effects,
+    )?
+    .built;
+    let target = build_loaded_module_with_host_catalogs(
+        &to_flat,
+        interner,
+        host_functions,
+        host_effects,
+    )?
+    .built;
 
     // A sort map is a homomorphism of the order-sorted signature: connected source sorts stay connected.
     for (index, left_name) in from_flat.sorts.iter().enumerate() {
@@ -366,10 +399,11 @@ pub fn validate_view_with_host_functions(
                 sort: target_sort,
             });
         }
-        Some(build_loaded_module_with_host_functions(
+        Some(build_loaded_module_with_host_catalogs(
             &term_pm,
             interner,
             host_functions,
+            host_effects,
         )?)
     } else {
         None

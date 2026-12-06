@@ -55,6 +55,7 @@ The user-facing contract remains in [`docs/manual.md`](../../manual.md). Issue r
 | ID | Issue | Type | User-facing boundary |
 |---|---|---|---|
 | TNK-DEV-017 | [Strict Rust reducers and reserved future control extensions](TNK-DEV-017-typed-rust-reducers.md) ([Stage 1 design and acceptance record](../strict-rust-reducers-design.md)) | Runtime/API feature | Reference §3.2, §16.1.1, Appendix G.3, and Appendix I |
+| TNK-DEV-018 | [Transition-level host effects, shared-signature forking, and kernel budgets](TNK-DEV-018-host-effects-and-kernel-fork.md) | Kernel/API feature | Reference §3.2, §10, §15.1, §16.1.2, §21, §22, Appendix G.4, and Appendix I |
 
 ## Explicitly not tracked as intended core work
 

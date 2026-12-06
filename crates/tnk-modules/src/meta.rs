@@ -21,6 +21,7 @@ use std::rc::Rc;
 
 use tnk_core::dag::{DagId, NaValue, NodeRepr};
 use tnk_core::descent::{DescentOps, MetaCtx};
+use tnk_core::effect::HostEffectCatalog;
 use tnk_core::engine::Engine;
 use tnk_core::host::{HostFunctionCatalog, ReducerFault};
 use tnk_core::search::Arrow;
@@ -39,9 +40,9 @@ use tnk_frontend::load::{
     build_command_dag, build_logic_command_parses, command_parse_furthest,
     executable_variant_equations, maude_variable_name_rank, parse_command_term,
     parse_statement_trace, reject_rewrite_fragment, statement_vars_bound,
-    try_build_loaded_module_homed_traced_with_host_functions,
-    try_build_loaded_module_with_host_functions,
-    try_build_loaded_module_with_host_functions_and_inline_statements,
+    try_build_loaded_module_homed_traced_with_host_catalogs,
+    try_build_loaded_module_with_host_catalogs,
+    try_build_loaded_module_with_host_catalogs_and_inline_statements,
 };
 use tnk_frontend::pretty::{
     PrintOptions, print_qid_tokens_with_options, print_raw, print_term, print_with_options,
@@ -591,6 +592,7 @@ pub struct MetaDescent<'a> {
     pub db: &'a ModuleDb,
     pub views: &'a ViewDb,
     host_functions: HostFunctionCatalog,
+    host_effects: HostEffectCatalog,
     unify_cache: Option<MetaUnifyCache>,
     state: &'a mut MetaState,
     interpreter_manager_accounting: bool,
@@ -888,6 +890,7 @@ impl<'a> MetaDescent<'a> {
             db,
             views,
             host_functions: HostFunctionCatalog::default(),
+            host_effects: HostEffectCatalog::default(),
             unify_cache: None,
             state,
             reducer_fault: None,
@@ -897,6 +900,23 @@ impl<'a> MetaDescent<'a> {
     /// Use the same immutable host capability catalog as the owning Session.
     pub fn with_host_functions(mut self, host_functions: HostFunctionCatalog) -> Self {
         self.host_functions = host_functions;
+        self
+    }
+
+    /// Use an immutable transition-level host-effect capability catalog for reflected builds.
+    pub fn with_host_effects(mut self, host_effects: HostEffectCatalog) -> Self {
+        self.host_effects = host_effects;
+        self
+    }
+
+    /// Configure both strict-reducer and host-effect capability catalogs together.
+    pub fn with_host_catalogs(
+        mut self,
+        host_functions: HostFunctionCatalog,
+        host_effects: HostEffectCatalog,
+    ) -> Self {
+        self.host_functions = host_functions;
+        self.host_effects = host_effects;
         self
     }
     fn capture_semantic<T>(&mut self, result: Result<T, ReducerFault>) -> Option<T> {
@@ -1314,10 +1334,11 @@ impl MetaDescent<'_> {
             let name = qid_text(ctx, *kids.first()?)?;
             down_bool(ctx, *kids.get(1)?)?;
             let flat = flatten(&name, self.db, self.views, self.interner).ok()?;
-            let attempt = try_build_loaded_module_with_host_functions(
+            let attempt = try_build_loaded_module_with_host_catalogs(
                 &flat,
                 self.interner,
                 &self.host_functions,
+                &self.host_effects,
             );
             return capture_loaded_module_build(&mut self.reducer_fault, attempt, |_| {});
         }
@@ -4930,10 +4951,11 @@ impl MetaDescent<'_> {
                 .map_err(|error| eprintln!("module_pieces {name} home {home} flatten: {error}"))
                 .ok()?;
             shell.statements.clear();
-            let attempt = try_build_loaded_module_with_host_functions(
+            let attempt = try_build_loaded_module_with_host_catalogs(
                 &shell,
                 self.interner,
                 &self.host_functions,
+                &self.host_effects,
             );
             let built = capture_loaded_module_build(&mut self.reducer_fault, attempt, |error| {
                 eprintln!("module_pieces {name} home {home} build: {error}")
@@ -4941,12 +4963,13 @@ impl MetaDescent<'_> {
             home_modules.insert(home.clone(), built);
         }
 
-        let attempt = try_build_loaded_module_homed_traced_with_host_functions(
+        let attempt = try_build_loaded_module_homed_traced_with_host_catalogs(
             &flat_pm,
             &statement_homes,
             &|home| home_modules.get(home),
             self.interner,
             &self.host_functions,
+            &self.host_effects,
         );
         let (mut loaded, statement_trace_refs) =
             capture_loaded_module_build(&mut self.reducer_fault, attempt, |error| {
@@ -5134,8 +5157,12 @@ impl MetaDescent<'_> {
             strat_defs: Vec::new(),
         };
         let flat = flatten_pre(&pm, self.db, self.views, self.interner).ok()?;
-        let attempt =
-            try_build_loaded_module_with_host_functions(&flat, self.interner, &self.host_functions);
+        let attempt = try_build_loaded_module_with_host_catalogs(
+            &flat,
+            self.interner,
+            &self.host_functions,
+            &self.host_effects,
+        );
         capture_loaded_module_build(&mut self.reducer_fault, attempt, |_| {})
     }
 
@@ -5276,10 +5303,11 @@ impl MetaDescent<'_> {
                             let mut shell =
                                 flatten(home, &reordered_db, self.views, self.interner).ok()?;
                             shell.statements.clear();
-                            let attempt = try_build_loaded_module_with_host_functions(
+                            let attempt = try_build_loaded_module_with_host_catalogs(
                                 &shell,
                                 self.interner,
                                 &self.host_functions,
+                                &self.host_effects,
                             );
                             let built = capture_loaded_module_build(
                                 &mut self.reducer_fault,
@@ -5288,12 +5316,13 @@ impl MetaDescent<'_> {
                             )?;
                             home_modules.insert(home.clone(), built);
                         }
-                        let attempt = try_build_loaded_module_homed_traced_with_host_functions(
+                        let attempt = try_build_loaded_module_homed_traced_with_host_catalogs(
                             &flattened,
                             &statement_homes,
                             &|home| home_modules.get(home),
                             self.interner,
                             &self.host_functions,
+                            &self.host_effects,
                         );
                         let (loaded, _) =
                             capture_loaded_module_build(&mut self.reducer_fault, attempt, |_| {})?;
@@ -5365,10 +5394,11 @@ impl MetaDescent<'_> {
         // one-way bindings are committed only after this callback succeeds. In particular, ordinary and
         // owise equations must reach a strict host operator before binding seals its top symbol.
         let mut source_statements = retain_source.then(Vec::new);
-        let mut loaded = match try_build_loaded_module_with_host_functions_and_inline_statements(
+        let mut loaded = match try_build_loaded_module_with_host_catalogs_and_inline_statements(
             &flat,
             self.interner,
             &self.host_functions,
+            &self.host_effects,
             |built, interner| {
                 // A named module's declared variables materialize its per-sort VariableSymbols in
                 // declaration order. Reproduce that module-lifetime order on every meta down-translation;

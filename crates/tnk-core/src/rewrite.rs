@@ -357,6 +357,7 @@ impl Rewriting {
     ) -> Result<RewriteStep, ReducerFault> {
         let mut steps = 0u64;
         loop {
+            engine.tick_step_budget(1)?;
             let reduced = engine.try_reduce(self.current)?;
             self.current = reduced;
             self.root.set(reduced);

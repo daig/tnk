@@ -330,7 +330,7 @@ instrumentation, not sleeps.
 
 **I-C1 gate:** cancellation leaves the Session reusable, does not leak roots or corrupt
 counts/state, and ordinary reduce throughput remains within D12's existing ≤2% bar. All
-I-S and retained gates stay green.
+I-S and retained gates stay green. *(Note: low-level `tnk-core` cooperative `StepBudget` and `FaultKind::{StepBudgetExceeded, Cancelled, StateLimitExceeded}` with `SemanticCheckpoint` rollback landed in [TNK-DEV-018](TNK-DEV-018-host-effects-and-kernel-fork.md); Session/manager wiring and I-C2/I-C3 remain unselected.)*
 
 ### I-C2 — thread-confined child workers
 

@@ -227,6 +227,9 @@ pub struct SatSolverHooks {
 pub enum SpecialOp {
     /// Host-provided pure strict reducer resolved through the signature's immutable catalog.
     HostFunction(crate::host::HostBindingId),
+    /// Host-provided transition-level effect symbol resolved through the signature's effect catalog.
+    /// Remains completely inert during equational `reduce`.
+    HostEffect(crate::host::HostEffectBindingId),
     /// `_==_` / `_=/=_`: reduce both arguments, compare them structurally, and return the configured
     /// equality or inequality constant.
     Equality { eq: SymbolId, neq: SymbolId },
@@ -703,6 +706,14 @@ impl Symbol {
     /// The operator's built-in reduction rule, if any.
     pub(crate) fn special(&self) -> Option<&SpecialOp> {
         self.special.as_ref()
+    }
+    /// The host-effect binding attached to this symbol, if any (`O(1)` check).
+    #[inline]
+    pub fn host_effect_binding(&self) -> Option<crate::host::HostEffectBindingId> {
+        match self.special {
+            Some(SpecialOp::HostEffect(binding)) => Some(binding),
+            _ => None,
+        }
     }
     /// Whether this symbol is an upper-layer META-LEVEL/LEXICAL descent operation.
     pub fn is_meta_operation(&self) -> bool {

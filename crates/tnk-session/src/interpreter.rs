@@ -128,6 +128,7 @@ pub(super) struct LocalInterpreterManager<'a> {
     source_db: &'a ModuleDb,
     source_views: &'a ViewDb,
     host_functions: &'a HostFunctionCatalog,
+    host_effects: &'a tnk_core::effect::HostEffectCatalog,
 }
 
 impl<'a> LocalInterpreterManager<'a> {
@@ -137,6 +138,7 @@ impl<'a> LocalInterpreterManager<'a> {
         source_db: &'a ModuleDb,
         source_views: &'a ViewDb,
         host_functions: &'a HostFunctionCatalog,
+        host_effects: &'a tnk_core::effect::HostEffectCatalog,
     ) -> Self {
         Self {
             registry,
@@ -144,6 +146,7 @@ impl<'a> LocalInterpreterManager<'a> {
             source_db,
             source_views,
             host_functions,
+            host_effects,
         }
     }
 
@@ -225,6 +228,7 @@ impl<'a> LocalInterpreterManager<'a> {
         let target = reply.rooted_at(target_node);
         let mut session = Session::builder()
             .host_functions(self.host_functions.clone())
+            .host_effects(self.host_effects.clone())
             .build();
         session.interner = self.source_interner.clone();
         session.db = self.source_db.clone();
@@ -326,13 +330,14 @@ impl LocalInterpreter {
 
             let decoded = {
                 let host_functions = session.host_functions.clone();
+                let host_effects = session.host_effects.clone();
                 let mut descent = MetaDescent::new(
                     &mut session.interner,
                     &session.db,
                     &session.views,
                     &mut session.meta_state,
                 )
-                .with_host_functions(host_functions);
+                .with_host_catalogs(host_functions, host_effects);
                 descent.down_module_with_source(ctx, hooks, module)
             };
 
@@ -413,13 +418,14 @@ impl LocalInterpreter {
             let view = *args.get(2)?;
             let decoded = {
                 let host_functions = session.host_functions.clone();
+                let host_effects = session.host_effects.clone();
                 let mut descent = MetaDescent::new(
                     &mut session.interner,
                     &session.db,
                     &session.views,
                     &mut session.meta_state,
                 )
-                .with_host_functions(host_functions);
+                .with_host_catalogs(host_functions, host_effects);
                 descent.down_view(ctx, hooks, view)
             }?;
             let name = decoded.name.clone();
@@ -1199,13 +1205,14 @@ fn invoke_descent(
     let before = ctx.rewrites();
     let attempt = {
         let host_functions = session.host_functions.clone();
+        let host_effects = session.host_effects.clone();
         let mut descent = MetaDescent::new(
             &mut session.interner,
             &session.db,
             &session.views,
             &mut session.meta_state,
         )
-        .with_host_functions(host_functions)
+        .with_host_catalogs(host_functions, host_effects)
         .with_interpreter_manager_accounting();
         descent.descend(ctx, op, hooks, redex)
     };
@@ -1232,6 +1239,7 @@ fn invoke_srewrite_descent(
     let attempt = {
         let Session {
             host_functions,
+            host_effects,
             interner,
             db,
             views,
@@ -1239,7 +1247,7 @@ fn invoke_srewrite_descent(
             ..
         } = session;
         let mut descent = MetaDescent::new(interner, db, views, meta_state)
-            .with_host_functions(host_functions.clone());
+            .with_host_catalogs(host_functions.clone(), host_effects.clone());
         descent.descend(ctx, MetaOp::Srewrite { depth_first }, hooks, redex)
     };
     match attempt {
@@ -1509,6 +1517,7 @@ impl Session {
     ) -> Option<(u64, DagId, DagId)> {
         let Session {
             host_functions,
+            host_effects,
             reducer_fault,
             modules,
             interner,
@@ -1529,7 +1538,7 @@ impl Session {
         loaded.built.engine.reset_rewrites();
         let attempt = {
             let mut descent = MetaDescent::new(interner, db, views, meta_state)
-                .with_host_functions(host_functions.clone());
+                .with_host_catalogs(host_functions.clone(), host_effects.clone());
             loaded.built.engine.try_reduce_with(subject, &mut descent)
         };
         let result = match attempt {
@@ -1592,6 +1601,7 @@ impl Session {
     ) -> Option<(u64, ExternalRewriteBreakdown, DagId, DagId)> {
         let Session {
             host_functions,
+            host_effects,
             reducer_fault,
             interner,
             db,
@@ -1640,6 +1650,7 @@ impl Session {
                     &mut rewriting,
                     loaded,
                     host_functions,
+                    host_effects,
                     interner,
                     db,
                     views,

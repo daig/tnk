@@ -125,6 +125,12 @@ pub(crate) struct PendingHostBinding {
     pub hooks: ResolvedHostHooks,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingHostEffectBinding {
+    pub symbol: SymbolId,
+    pub key: String,
+}
+
 /// A built module: kernel engine plus frontend resolution tables and raw statements. Statement term
 /// bubbles are parsed only after the per-module grammar has been built.
 pub struct BuiltModule {
@@ -145,6 +151,8 @@ pub struct BuiltModule {
     pub statements: Vec<Statement>,
     /// Validated source host attachments, committed after source equations have been installed.
     pub(crate) pending_host_bindings: Vec<PendingHostBinding>,
+    /// Validated source host-effect attachments, committed alongside strict host bindings.
+    pub(crate) pending_host_effect_bindings: Vec<PendingHostEffectBinding>,
     /// Per-equation trace metadata, indexed by the kernel's dense equation id (populated by
     /// `load_statements`; empty until statements are loaded). See [`EqTrace`].
     pub eq_traces: Vec<EqTrace>,

@@ -3,6 +3,8 @@
 
 use crate::grammar::{Action, GSym, Grammar, Nt};
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 
 /// A compiled production: like [`crate::grammar::Production`] but with the per-nonterminal gather bounds
 /// spread to a per-rhs-position vector (`None` at terminals), so the Earley completer can read the bound
@@ -18,17 +20,43 @@ pub struct CProd {
     pub action: Action,
 }
 
-/// A grammar in working form: productions plus an index `lhs nonterminal → production numbers` used by
-/// the Earley predictor.
-///
-/// `Clone` supports per-import statement reparsing: a home module's compiled grammar is cloned and its
-/// production *actions* re-pointed at a flattened module's symbol table
-/// ([`crate::load::remap_home_grammar`]), so an imported statement re-parses in its home grammar while
-/// building over the flattened module's symbols.
+/// Inner shareable grammar tables wrapped by [`CompiledGrammar`].
 #[derive(Debug, Clone)]
-pub struct CompiledGrammar {
+pub struct CompiledGrammarInner {
     pub prods: Vec<CProd>,
     by_lhs: HashMap<Nt, Vec<u32>>,
+}
+
+impl CompiledGrammarInner {
+    /// The production numbers whose lhs is `nt` (empty if none) — the predictor's expansion of `nt`.
+    pub fn productions_for(&self, nt: Nt) -> &[u32] {
+        self.by_lhs.get(&nt).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// A grammar in working form: productions plus an index `lhs nonterminal → production numbers` used by
+/// the Earley predictor, backed by `Rc` so cloned grammars (or shared parent/overlay children) share
+/// tables in O(1) without rebuilding productions or Earley state.
+///
+/// Mutable access copy-on-writes through [`DerefMut`] when `remap_home_grammar` re-points production
+/// actions across flattened modules.
+#[derive(Debug, Clone)]
+pub struct CompiledGrammar(Rc<CompiledGrammarInner>);
+
+impl Deref for CompiledGrammar {
+    type Target = CompiledGrammarInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for CompiledGrammar {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Rc::make_mut(&mut self.0)
+    }
 }
 
 impl CompiledGrammar {
@@ -57,11 +85,6 @@ impl CompiledGrammar {
                 action: p.action,
             });
         }
-        CompiledGrammar { prods, by_lhs }
-    }
-
-    /// The production numbers whose lhs is `nt` (empty if none) — the predictor's expansion of `nt`.
-    pub fn productions_for(&self, nt: Nt) -> &[u32] {
-        self.by_lhs.get(&nt).map_or(&[], Vec::as_slice)
+        CompiledGrammar(Rc::new(CompiledGrammarInner { prods, by_lhs }))
     }
 }

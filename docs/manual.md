@@ -192,7 +192,7 @@ Theory declarations retain statements as specification material. `[nonexec]` sta
 
 **TNK-REDUCE-003 — Evaluation strategy.** Operator `strat (...)` controls argument/top evaluation order using 1-based argument positions and `0` for a top-rewrite attempt. Without an explicit strategy TNK uses its standard eager strategy. `[frozen]` and `frozen (positions)` suppress rule-rewrite descent at the designated arguments; equations required to form canonical terms still govern reduction according to the operator strategy.
 
-Configured `HostFunctionSymbol` attachments are the open strict-eager special class. Their additional admission, scoped-callback, decline, result-validation, fault, and purity contracts are `TNK-HOST-001` through `TNK-HOST-004` in §16.1.1.
+Configured `HostFunctionSymbol` attachments are the open strict-eager special class; their contracts are `TNK-HOST-001` through `TNK-HOST-004` in §16.1.1. Configured `HostEffectSymbol` attachments are transition-level host capabilities that remain equationally inert during `reduce` and are inspected/stamped along the unfrozen spine by an embedding host (`TNK-EFFECT-001` through `TNK-EFFECT-003` in §16.1.2).
 
 ### 3.3 Membership evaluation
 
@@ -218,7 +218,7 @@ The first complete condition branch is accepted. Enumeration among otherwise tie
 
 **TNK-COND-002 — Variable discipline.** An equation or membership right side/target condition may use only variables bound by its left side or by earlier condition fragments. A rule may similarly introduce variables through earlier condition fragments; an executable statement with an unbound right-side variable is rejected. Rewrite fragments are legal only in rule conditions.
 
-**TNK-COND-003 — Divergence.** Rewrite conditions can explore an unbounded state space and recursive conditions can diverge. TNK avoids process-stack overflow at the recursive condition seam, but it does not impose a semantic timeout and exposes no cooperative cancellation token.
+**TNK-COND-003 — Divergence.** Rewrite conditions can explore an unbounded state space and recursive conditions can diverge. TNK avoids process-stack overflow at the recursive condition seam; `Session::eval` imposes no implicit semantic timeout, while lower-level `tnk_core::Engine` embeddings may attach an explicit `StepBudget` (see §22).
 
 ### 3.5 Rules
 
@@ -377,14 +377,14 @@ In a `var`/`vars` name list, in a module or a view, a `,` token separates names 
 | `frozen`, `frozen (...)` | rule/narrowing descent barrier |
 | `format (...)` | pretty-printer layout controls |
 | `poly (...)` | expand listed argument/range positions (`1..n`, range `0`) over each kind |
-| `special (...)` | bind an implemented built-in or a configured strict Rust reducer |
+| `special (...)` | bind an implemented built-in, a configured strict Rust reducer, or a configured transition-level host effect |
 | `config`, `obj`, `msg`, `portal` and long aliases | object/external scheduler roles |
 | `pconst` | parameter-theory constant, mapped through views |
 | `ditto` | inherit the preceding declaration's attributes where valid |
 | `metadata`, `latex`, `rpo` | accepted non-semantic metadata/termination hints |
 | `memo` | Unsupported: accepted, warned about, and has no execution effect |
 
-**TNK-DECL-001 — Unknown attributes and hooks.** An unknown operator attribute or unknown `special` subdirective is rejected. `HostFunctionSymbol` is supported only when its key resolves in the configured `HostFunctionCatalog`; a missing capability or invalid attachment rejects the module atomically. Other recognized `id-hook` classes with no TNK implementation attach no `SpecialOp`; the operator remains ordinary and may still reduce by user equations. This Unsupported non-host binding is currently silent at build time, so an unchanged term is not evidence that the hook ran.
+**TNK-DECL-001 — Unknown attributes and hooks.** An unknown operator attribute or unknown `special` subdirective is rejected. `HostFunctionSymbol` and `HostEffectSymbol` are supported only when their keys resolve in the configured `HostFunctionCatalog` or `HostEffectCatalog`; a missing capability or invalid attachment rejects the module atomically. Other recognized `id-hook` classes with no TNK implementation attach no `SpecialOp`; the operator remains ordinary and may still reduce by user equations. This Unsupported non-host binding is currently silent at build time, so an unchanged term is not evidence that the hook ran.
 
 `special` accepts `id-hook CLASS (...)`, `op-hook PURPOSE (...)`, and `term-hook PURPOSE (...)`. Hook names are library integration interfaces. §16.1 and Appendix G classify the supported classes.
 
@@ -594,7 +594,7 @@ The first bound limits solutions and the second bounds rule-transition depth.
 
 **TNK-SEARCH-001 — Graph.** Search equationally normalizes each state and interns semantically equal states into one graph node. It explores lazily in breadth-first discovery order. Distinct paths to an equal canonical state do not create duplicate states; all discovered rule labels reaching a forward arc remain available for graph inspection.
 
-**TNK-SEARCH-002 — Results.** A state is a solution when its depth satisfies the arrow, the goal matches, and `such that` succeeds. Search is sound and duplicate-state-free. In a finite graph with no depth bound it is complete. In an infinite graph an unbounded search may not terminate. Solution depths are nondecreasing; ordering within one depth is Implementation-defined.
+**TNK-SEARCH-002 — Results.** A state is a solution when its depth satisfies the arrow, the goal matches, and `such that` succeeds. Search is sound and duplicate-state-free. In a finite graph with no depth or state bound it is complete. In an infinite graph an unbounded search may not terminate. Solution depths are nondecreasing; ordering within one depth is Implementation-defined. At the kernel API (`Engine::search_with_bounds` / `Engine::try_search_with_bounds`), `Search` additionally accepts an optional `max_states` cap and exposes `SearchVerdict::{Proven, BoundedOk { depth_pruned, state_cap_pruned }, Counterexample, Incomplete}` so embeddings can distinguish finite exhaustion from depth or state-cap truncation; under `=>!`, a state whose successor enumeration was truncated by `max_states` is never misclassified as a terminal normal form.
 
 **TNK-SEARCH-003 — Counts and paths.** Each solution reports its graph state, discovered-state count, and rewrite-count snapshot after its condition succeeds. `show path N .` follows the stored BFS predecessor tree. `show search graph .` reports discovered nodes and known arcs; because expansion is lazy, a bounded search may expose only a prefix of the reachable graph.
 
@@ -736,7 +736,7 @@ LTL model checking and LTL satisfiability are hooked operators supplied by a loa
 
 **TNK-LTL-002 — Formula semantics.** Supported formulas include propositions, Boolean connectives, next, until, and release; derived temporal operators are reduced through the loaded formula equations/hooks. Formula construction and automata simplification must preserve the accepted infinite-word language. Exact internal VWAA/Büchi state numbers, BDD variable numbers, and automaton dumps are not public contracts.
 
-**TNK-LTL-003 — Termination.** Finite reachable graphs yield a decision. Infinite-state rewriting may make model checking diverge; there is no implicit cutoff.
+**TNK-LTL-003 — Termination.** Finite reachable graphs yield a decision. Infinite-state rewriting may make model checking diverge unless the embedding attaches an explicit kernel `StepBudget` (`max_steps`, cooperative cancellation flag, or `with_max_states` state-space cap), in which case `try_reduce` aborts atomically with `ReducerFault` (`StepBudgetExceeded`, `Cancelled`, or `StateLimitExceeded`) rather than manufacturing a spurious deadlock self-loop.
 
 ### 15.2 Variant satisfiability
 
@@ -783,7 +783,23 @@ The key is a dotted lowercase identifier matching `^[a-z](?:[a-z0-9-]*[a-z0-9])?
 
 **TNK-HOST-003 — Scoped callback boundary.** `StrictReducer::reduce` receives `StrictCall`, callback-scoped `NormalDag` arguments and `RedexDag`, and a `StrictReduceCtx`. `StrictCall::hooks()` returns `ScopedHostHooks<'ctx>`; its purpose lookups return opaque invariant-lifetime `HostSymbol<'ctx>` construction capabilities rather than raw hook IDs. `StrictCall::argument(position)` panics outside `arguments()`, and scoped hook lookups panic for a purpose absent from the successfully bound descriptor. The context can inspect `DagView`/`ChildView`, test groundness, fallibly decode supported native values, reuse an argument, and build constants, applications, or byte strings through the active signature. Its raw `top` result is observation-only and cannot be passed to a builder. `StrictReduceCtx::app` is theory-aware rather than free-only: after checking signature membership, arity, and a compatible declaration, it routes construction through the active free/ACU/AU/CUI representation, including declared associativity, commutativity, idempotence, and identity canonicalization/collapse. The context exposes no raw `DagId`, owning `Engine`, signature mutation, nested reduction, or collection API. `BuiltDag` proves same-callback construction/provenance, not normality. Returned terms from another kind, the kind error sort, or a sort not below the selected range are reducer faults and never become decline.
 
-**TNK-HOST-004 — Fault, atomicity, and trust boundary.** `ReducerFault` is an implementation or contract failure, distinct from domain decline. The owning fallible semantic operation restores its TNK-owned checkpoint: aggregate and breakdown counts, trace/event append state, and operation state roll back; no ordinary-equation or `[owise]` fallback is attempted. A resumable owner is faulted and returns the same fault on later calls. Session commands render one `error: strict reducer ... failed: ...` diagnostic and retain no continuation. Lower-level embeddings use fallible operations such as `Engine::try_reduce`, `Rewriting::try_run`, and `Search::try_next_solution`; corresponding infallible convenience methods panic on `ReducerFault` as stated in their `# Panics` sections. This atomicity does not roll back callback-authored external side effects. A callback panic is a trusted-code panic: TNK neither catches nor converts it to `ReducerFault`, guarantees rollback, nor guarantees process survival; it follows the embedding's Rust unwind/abort policy. Every `StrictReducer` and typed callback MUST be deterministic and referentially transparent for the canonical redex, immutable signature, and binding. It MUST NOT make ordinary reduction depend on time, I/O, randomness, nondeterministic services, mutable result-affecting host state, or externally visible side effects. Callback execution is synchronous and offers no cancellation token, timeout, async yield, preemption, general user transaction, or callback-side-effect rollback; it may diverge, block, or exhaust CPU/memory. Reducer authors are responsible for termination and resource bounds, and hosts evaluating untrusted callbacks or terms must enforce interruption through outer process isolation.
+**TNK-HOST-004 — Fault, atomicity, and trust boundary.** `ReducerFault` is an implementation, contract, or kernel-budget failure, distinct from domain decline (`FaultKind::{Reducer, StepBudgetExceeded, Cancelled, StateLimitExceeded}`). The owning fallible semantic operation restores its TNK-owned checkpoint: aggregate and breakdown counts, trace/event append state, and operation state roll back; no ordinary-equation or `[owise]` fallback is attempted. A resumable owner is faulted and returns the same fault on later calls. Session commands render one `error: strict reducer ... failed: ...` diagnostic and retain no continuation. Lower-level embeddings use fallible operations such as `Engine::try_reduce`, `Rewriting::try_run`, and `Search::try_next_solution`; corresponding infallible convenience methods panic on `ReducerFault` as stated in their `# Panics` sections. This atomicity does not roll back callback-authored external side effects. A callback panic is a trusted-code panic: TNK neither catches nor converts it to `ReducerFault`, guarantees rollback, nor guarantees process survival; it follows the embedding's Rust unwind/abort policy. Every `StrictReducer` and typed callback MUST be deterministic and referentially transparent for the canonical redex, immutable signature, and binding. It MUST NOT make ordinary reduction depend on time, I/O, randomness, nondeterministic services, mutable result-affecting host state, or externally visible side effects. Callback execution is synchronous and offers no cancellation token, timeout, async yield, preemption, general user transaction, or callback-side-effect rollback; it may diverge, block, or exhaust CPU/memory. Reducer authors are responsible for termination and resource bounds, and hosts evaluating untrusted callbacks or terms must enforce interruption through outer process isolation.
+
+### 16.1.2 Transition-level host effects
+
+Transition-level host effects (`HostEffectSymbol`) are an **Optional** host capability for impure, asynchronous, or nondeterministic operations coordinated outside equational reduction. Unlike `HostFunctionSymbol`, a host-effect operator never executes a callback inside `reduce`.
+
+**TNK-EFFECT-001 — Capability binding.** A host constructs an immutable `tnk_core::effect::HostEffectCatalog` before module construction and supplies it through `Session::builder().host_effects(...)`, a `*_with_host_catalogs` frontend/module loader, or `Engine::{with_host_effects, with_host_catalogs}`. Source binds an operator with:
+
+```maude
+[special (id-hook HostEffectSymbol (io.sample))]
+```
+
+Keys follow the same canonical dotted lowercase grammar as `HostFunctionKey`. Duplicate registrations, missing keys, mismatched arity, `[ctor]` declarations, polymorphic declarations, non-free root theories, `op-hook`/`term-hook` attachments, or inconsistent overload bindings reject module construction atomically. Valid attachments seal once semantic execution or runtime forking begins. Module sums, renaming, views, parameter instantiation, dependent rebuilds, reflection, and child interpreters preserve the configured catalog and exact key.
+
+**TNK-EFFECT-002 — Inert equational semantics.** During `reduce`, a bound `HostEffectSymbol` operator evaluates its permitted arguments according to its strategy and then remains an unreduced canonical application when no user equation matches; it never invokes I/O or mutates normal-form caches, and `Symbol::host_effect_binding()` identifies it in $O(1)$ time without string comparisons. Because it represents a pending computation rather than a constructor value, `[ctor]` is prohibited so initial-equality (`_==_`) decomposition cannot unsoundly equate distinct pending calls.
+
+**TNK-EFFECT-003 — Ticket spine traversal.** At the kernel boundary, `Engine::stamp_host_effects` walks the unfrozen spine of a DAG under a `TicketSchema` and a `HostEffectVisitor`, skipping `frozen` argument positions and deferring any outer effect call whose unfrozen descendants already contain in-flight tickets. Each exposed call with `EffectDecision::Stamp` receives a fresh monotonically increasing ticket ID, de-aliasing DAG-shared (CSE) and ACU-multiplicity-shared redexes into distinct ticket nodes while memoizing pure ticket-free subgraphs in $O(|G|)$ time and preserving `reduced_epoch` on untouched subtrees across `Engine::substitute_tickets`. `Engine::live_tickets` collects reachable unfrozen ticket IDs so orphaned branches dropped by rewriting can be cancelled by the host.
 
 ### 16.2 Reflection
 
@@ -1020,9 +1036,9 @@ The reusable source pipeline and its principal entry points are:
 | lexical | `lex::Interner`, `lex::tokenize` | token vector; lexer recovery is represented by token classes |
 | surface | `surface::parser::Parser::new`, `parse_top_item`, `parse_source` | `Result<..., String>` plus retained module diagnostics |
 | grammar | `grammar::build::compile_module_grammar`, `cfparser::parse_forest`/`parse_forest_pick` | compiled grammar or parse/effort error |
-| direct frontend | `load::{load_source,load_source_with_host_functions,build_loaded_module,build_loaded_module_with_host_functions,try_build_loaded_module_with_host_functions,build_loaded_module_with_host_functions_and_inline_statements,try_build_loaded_module_with_host_functions_and_inline_statements}`; homed/traced string and typed build variants; public `sig::build_sig::build_module`; command builders; `pretty::print_pretty` | `LoadedModule`/command owner, string diagnostic, or typed `LoadedModuleBuildError::{Invalid,Reducer}` |
-| module algebra | `ModuleDb`, `ViewDb`, `validate_view`, `flatten_and_build`, `load_program` and their `_with_host_functions` variants | transactional `Result` at composition/build boundary |
-| Session | `Session::{new,builder,input_complete,eval,set_stdin,current}`, `SessionBuilder::host_functions` | unwrapped `Eval` text/exit flag |
+| direct frontend | `load::{load_source,load_source_with_host_functions,load_source_with_host_catalogs,build_loaded_module,build_loaded_module_with_host_functions,build_loaded_module_with_host_catalogs,try_build_loaded_module_with_host_functions,try_build_loaded_module_with_host_catalogs,build_loaded_module_with_host_functions_and_inline_statements,try_build_loaded_module_with_host_functions_and_inline_statements,try_build_loaded_module_with_host_catalogs_and_inline_statements}`; homed/traced string and typed build variants; `LoadedModule::{fork_engine,try_fork_engine,parse_command_term,build_command_dag_into,print_raw_with_engine,print_pretty_with_engine}`; public `sig::build_sig::{build_module,build_module_with_host_catalogs}`; command builders; `pretty::print_pretty` | `LoadedModule`/command owner, string diagnostic, or typed `LoadedModuleBuildError::{Invalid,Reducer}` |
+| module algebra | `ModuleDb`, `ViewDb`, `validate_view`, `flatten_and_build`, `load_program` and their `_with_host_functions` / `_with_host_catalogs` variants | transactional `Result` at composition/build boundary |
+| Session | `Session::{new,builder,input_complete,eval,set_stdin,current}`, `SessionBuilder::{host_functions,host_effects}` | unwrapped `Eval` text/exit flag |
 | terminal | `Repl::{new,input_complete,eval,set_stdin,current}` | wrapped `Eval`; binary owns actual terminal I/O |
 
 **TNK-API-002 — Shared interner.** Tokens, module source, built variable names, and pretty-printing that exchange raw intern indices MUST use the same `Interner`. Intern indices are process-local implementation data, not persistent IDs.
@@ -1032,7 +1048,9 @@ The reusable source pipeline and its principal entry points are:
 
 `tnk_core::Engine` can be used without source syntax. The primary sequence is `Engine::new`, `add_sort`/`add_subsort`, `close_sorts`, signature declaration/hook registration, `Term` construction and `instantiate`, then reduction, match, rewriting, search, unification, variant, narrowing, SMT, or LTL owners. `SortId`, `KindId`, `SymbolId`, and `DagId` are engine-relative handles. `RootGuard` pins a DAG across GC-capable calls.
 
-For strict host reducers, construct an immutable `HostFunctionCatalog`, create the Engine with `Engine::with_host_functions`, build signature-local supporting-hook inputs with `ResolvedHostHooks::builder`, and call `validate_host_function_binding`/`bind_host_function` before semantic execution. `ResolvedHostHooks` is build-time binding data; its raw symbol lookup is not callback API. A `StrictCall` instead exposes `ScopedHostHooks<'ctx>`, whose purpose lookups produce opaque invariant-lifetime `HostSymbol<'ctx>` construction capabilities. The binding is sealed after execution begins; construct a new Engine to change catalog semantics. Callback-facing proof wrappers and theory-aware builders are in `tnk_core::host`.
+For strict host reducers and transition-level host effects, construct immutable `HostFunctionCatalog` / `HostEffectCatalog` instances, create the Engine with `Engine::{with_host_functions, with_host_effects, with_host_catalogs}`, and call `validate_host_function_binding`/`bind_host_function` or `validate_host_effect_binding`/`bind_host_effect` before semantic execution. `ResolvedHostHooks` is build-time binding data; its raw symbol lookup is not callback API. A `StrictCall` instead exposes `ScopedHostHooks<'ctx>`, whose purpose lookups produce opaque invariant-lifetime `HostSymbol<'ctx>` construction capabilities. Bindings seal after execution or runtime forking begins; construct a new Engine to change catalog semantics. Callback-facing proof wrappers and theory-aware builders are in `tnk_core::host`; ticket-spine helpers and `StepBudget` are in `tnk_core::effect`.
+
+A sealed `Engine` stores its compiled signature and rewrite tables behind `Rc<Signature>` while keeping the DAG arena, normal-form cache epoch, rewrite counters, and optional `StepBudget` private to its `Runtime`. Calling `Engine::fork_empty_runtime` (`LoadedModule::fork_engine`) or `Engine::try_fork_runtime` (`LoadedModule::try_fork_engine`) creates an isolated child `Engine` sharing the immutable `Rc<Signature>` (and `Rc`-shared `CompiledGrammar` on `LoadedModule`) in nanoseconds without copying equations, rules, or grammars. Ground DAGs move across independent `Engine` instances with compatible surface signatures via `tnk_core::external::DagEnvelope::{capture, rebuild}` without requiring `META-LEVEL` hooks, resolving overloaded operators bottom-up from rebuilt child sorts.
 
 **TNK-API-003 — Engine isolation.** Every ID is relative to one Engine. An Engine is instance state; there is no global signature or DAG arena. A client MUST close sorts before operations that require kinds and MUST finish signature mutation before relying on cached term sorts. It MUST root DAGs that survive a GC-capable call. Passing a stale or cross-engine ID, mutating the signature out of order, or indexing a missing substitution slot violates a Rust API precondition and may panic; accepted source text must not reach those paths.
 
@@ -1073,6 +1091,7 @@ For strict host reducers, construct an immutable `HostFunctionCatalog`, create t
 | listed reflection descent | Experimental | loaded hook/facade capability | `TNK-META-*` |
 | built-in operator families | Optional | only after hooks resolve | `TNK-BUILTIN-001`, Appendix G |
 | strict host-provided Rust reducers | Optional | configured immutable `HostFunctionCatalog`; trusted in-process callbacks | `TNK-HOST-*`, Appendix G.3 |
+| transition-level host effects | Optional | configured immutable `HostEffectCatalog`; inert in `reduce`, kernel ticket spine | `TNK-EFFECT-*`, Appendix G.4 |
 | semantic term rendering | Stable | supported grammar/literal domain | `TNK-OUT-002` |
 | Session text record/completion schema | Experimental | `Eval` is not typed | `TNK-OUT-001/003` |
 | exact large aggregate rewrite totals | Experimental diagnostic | not a semantic contract | `TNK-COUNT-002` |
@@ -1096,7 +1115,7 @@ The following boundaries are explicit:
 9. Ordinary search tracing is unsupported; graph/path inspection remains available.
 10. Import modes do not enforce protection obligations.
 11. LaTeX and filename scanner modes are outside the TNK source lexer.
-12. There is no evaluation cancellation API, semantic timeout, general transaction rollback beyond the documented `ReducerFault` atomicity, or concurrency guarantee.
+12. At the `Session::eval` surface there is no evaluation cancellation API, semantic timeout, general transaction rollback beyond the documented `ReducerFault` atomicity, or concurrency guarantee; cooperative `StepBudget` step/state/cancellation bounds exist only on lower-level `tnk_core::Engine` drivers.
 13. Strict reducers cannot implement lazy selection, evaluator-controlled argument demand, stateful/nondeterministic computation, asynchronous work, or external I/O; those require a different control/rewrite/external contract.
 
 **TNK-BOUNDARY-001 — No silent success.** Unsupported behavior MUST NOT be reported as a successful semantic result. A recognized inert hook may leave its term unreduced, but that is an explicit Unsupported outcome, not evidence the operation ran.
@@ -1568,6 +1587,16 @@ Exactly one canonical `KEY` is required. The configured `StrictReducerDescriptor
 
 Only fixed-arity free operators under the standard eager strategy are admitted. Existing TNK-owned id-hook classes retain their bespoke dispatch contracts. In particular, `BranchSymbol`, `CounterSymbol`, META descent, and external managers are not `StrictReducer`s. `HostControlSymbol` is a reserved, Unsupported name for a possible future strategy-aware protocol: it never consults `HostFunctionCatalog`, never installs a strict binding, and remains ordinary/inert in this release even when its data token exactly matches a registered strict key.
 
+### G.4 Transition-level host-effect attachments
+
+`HostEffectSymbol` declares an operator whose external resolution is coordinated outside `reduce`:
+
+```text
+id-hook HostEffectSymbol (KEY)
+```
+
+Exactly one canonical `KEY` is required and must match a `HostEffectDescriptor` of the same arity in the configured `HostEffectCatalog`. Supporting `op-hook`/`term-hook` subdirectives, `[ctor]`, `[poly]`, and non-free root theories are rejected at build time. During `reduce`, the operator remains equationally inert unless matched by an explicit user equation; at the kernel boundary, `Engine::{stamp_host_effects, substitute_tickets, live_tickets, decode_ticket}` manage unfrozen ticket stamping and substitution.
+
 # Appendix H — Observable result and diagnostic schema
 
 ### H.1 Public record
@@ -1662,7 +1691,7 @@ Here, **silent** means that `Session::eval` adds no diagnostic text for the name
 
 | Input or outcome | Current diagnostic/output | Current state/evaluation effect |
 |---|---|---|
-| recognized non-host `id-hook` class with no TNK implementation, or an unknown special id-hook class | silent | no `SpecialOp` is attached; the operator remains ordinary and may still reduce through user equations; missing `HostFunctionSymbol` capabilities instead follow `TNK-HOST-001` and reject the module |
+| recognized non-host `id-hook` class with no TNK implementation, or an unknown special id-hook class | silent | no `SpecialOp` is attached; the operator remains ordinary and may still reduce through user equations; missing `HostFunctionSymbol` or `HostEffectSymbol` capabilities instead follow `TNK-HOST-001` / `TNK-EFFECT-001` and reject the module |
 | unknown `set` control, unsupported `set include` module, or unrecognized value on the include/breakdown/verbose/timing paths | silent | the directive is consumed and the corresponding Session setting is unchanged |
 | `set memo ...`, `set clear memo`, `do clear memo`, or `set show timing on` | `warning:` that the capability is unavailable | no memo table or timing mode is enabled; other Session state is unchanged |
 | ordinary unification rejected by low-level unsupported-theory readiness | command echo only; no warning, unifier, `No unifier.`, or completion marker | no unifier stream or continuation is created |
@@ -1681,7 +1710,7 @@ These rows expose current inconsistencies rather than synthesizing a general rec
 | `tnk-session` | `Session::input_complete(&mut self, &str) -> bool` | host-side submission completeness probe; `TNK-SESSION-004` |
 | `tnk-session` | `Session::set_stdin(impl Into<String>)` | replaces scripted input for external `getLine`; `TNK-API-001` |
 | `tnk-session` | `Session::current() -> Option<&str>` | current selected module name |
-| `tnk-session` | `Session::builder() -> SessionBuilder`, `SessionBuilder::{host_functions,reduce_gc_interval,build}` | configures one immutable reducer capability set inherited by modules and child interpreters; `TNK-HOST-*` |
+| `tnk-session` | `Session::builder() -> SessionBuilder`, `SessionBuilder::{host_functions,host_effects,reduce_gc_interval,build}` | configures immutable reducer and host-effect capability sets inherited by modules and child interpreters; `TNK-HOST-*`, `TNK-EFFECT-*` |
 | `tnk-repl` | `Repl::new(bool)` | terminal policy wrapper with fixed color selection |
 | `tnk-repl` | `Repl::eval(&mut self, &str) -> Eval` | Session evaluation plus exactly one wrapping pass |
 | `tnk-repl` | `Repl::input_complete`, `set_stdin`, `current` | forwards the corresponding Session behavior |
@@ -1697,6 +1726,7 @@ These rows expose current inconsistencies rather than synthesizing a general rec
 | `tnk-core` | `host::{StrictReducerDescriptor,StrictReducerDescriptorBuilder,HookSort,OpHookRequirement,TermHookRequirement,ResolvedHostHooks,ResolvedHostHooksBuilder,HostBindingId,HostBindingError}`, `StrictReducerDescriptor::{builder,arity,required_op_hooks,required_term_hooks}`, `StrictReducerDescriptorBuilder::{require_op_hook,require_constant_term_hook,build}`, `ResolvedHostHooks::builder`, `ResolvedHostHooksBuilder::{op,constant_term,build}` | descriptor requirements and build-time signature binding; raw resolved-hook lookup remains crate-private |
 | `tnk-core` | `host::{StrictReducer,StrictCall,StrictReduceCtx,ScopedHostHooks,HostSymbol,NormalDag,RedexDag,DagRef,DagView,ChildView,BuiltDag,StrictOutcome,ReducerFault,BuildError}` | trusted scoped callback protocol, opaque hook capabilities, inspection, theory-aware construction, outcomes, and faults; `TNK-HOST-*` |
 | `tnk-core` | `host::codecs::{StringCodec,string}` and `HostFunctionCatalogBuilder::{register_typed1,register_typed2}` | borrowed zero-copy byte-string inputs, all-decodes callback gating, and owned output encoded through `stringSymbol` |
+| `tnk-core` | `effect::{HostEffectCatalog,HostEffectCatalogBuilder,HostEffectKey,HostEffectId,HostEffectDescriptor,HostEffectRegistrationError,HostEffectBindingError,TicketIdCodec,TicketSchema,MintedTicket,StampReport,EffectDecision,HostEffectVisitor,StepBudget}`, `Engine::{with_host_effects,with_host_catalogs,host_effects,validate_host_effect_binding,bind_host_effect,fork_empty_runtime,try_fork_runtime,prepare_var_symbols,set_step_budget,stamp_host_effects,substitute_tickets,live_tickets,decode_ticket,search_with_bounds,try_search_with_bounds}`, `external::{DagEnvelope,DagEnvelopeError}`, `search::SearchVerdict` | transition-level host effects, zero-copy `Rc<Signature>` engine forking, cooperative step/state/cancellation budgets, bounded search verdicts, and hook-free ground DAG transport; `TNK-EFFECT-*`, `TNK-SEARCH-002`, `TNK-LTL-003` |
 | `tnk-core` | public rewrite/search/unify/variant/narrow/SMT records and their `try_*` drivers | lower-level resumable semantic engines; corresponding Part III clauses and documented `ReducerFault`/panic boundaries |
 
 The crate roots expose additional structural types needed to construct signatures and inspect lower-level results. Those types are supported only with their Rust type invariants; source-language conformance belongs to the frontend/module/Session entry points. Engine-relative IDs MUST NOT be mixed across engines.
@@ -1746,6 +1776,7 @@ This ledger applies the §0.2 state vocabulary. A narrower row overrides a broad
 | object modules and synchronous local interpreters | Optional | loaded `CONFIGURATION`/META-INTERPRETER surfaces |
 | standard stream external managers | Optional | loaded protocol hooks and host/CLI stream |
 | strict Rust reducers (`HostFunctionSymbol`) | Optional | embedding supplies an immutable matching `HostFunctionCatalog`; otherwise attachment is rejected atomically |
+| transition-level host effects (`HostEffectSymbol`) | Optional | embedding supplies an immutable matching `HostEffectCatalog`; otherwise attachment is rejected atomically |
 | Session persistence, loading, continuations, settings | Stable | default profile |
 | REPL adapter, CLI flags, fixed 80-column wrapping | Stable | executable profile |
 | human output prose, whitespace, color, trace formatting, verbose/breakdown layout | Experimental | semantic fields in Appendix H remain contractual |
@@ -1860,6 +1891,7 @@ The identifier is the stable reference; section numbers are navigational. The in
 | variant satisfiability | `TNK-VSAT-001` | §15.2 |
 | built-ins | `TNK-BUILTIN-001` | §16.1 |
 | strict host reducers | `TNK-HOST-001`, `TNK-HOST-002`, `TNK-HOST-003`, `TNK-HOST-004` | §16.1.1 |
+| transition-level host effects | `TNK-EFFECT-001`, `TNK-EFFECT-002`, `TNK-EFFECT-003` | §16.1.2 |
 | reflection | `TNK-META-001`, `TNK-META-002` | §16.2 |
 | objects/interpreters | `TNK-OO-001`, `TNK-OO-002` | §16.3 |
 | Session state | `TNK-SESSION-001`, `TNK-SESSION-002`, `TNK-SESSION-003`, `TNK-SESSION-004`, `TNK-SESSION-005`, `TNK-SESSION-006` | §17 |

@@ -7,7 +7,7 @@ use crate::descent::DescentOps;
 use crate::engine::{ModelCheckStats, Runtime, Signature};
 use crate::host::ReducerFault;
 use crate::root::RootGuard;
-use crate::search::{GraphContext, RawSuccessors, StateGraph};
+use crate::search::{GetNextOutcome, GraphContext, RawSuccessors, StateGraph};
 use crate::symbol::ModelCheckerHooks;
 use std::collections::{BTreeSet, VecDeque};
 
@@ -17,6 +17,16 @@ pub(crate) trait System {
     fn get_next_state(&mut self, state: usize, transition: usize) -> Option<usize>;
 
     fn check_proposition(&mut self, state: usize, proposition: usize) -> bool;
+
+    /// Charge cooperative execution budget for one checker step; returns `false` on abort.
+    fn tick(&mut self) -> bool {
+        true
+    }
+
+    /// Whether the system aborted due to a reducer fault or exhausted step budget.
+    fn aborted(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,8 +67,12 @@ impl<'a, S: System> ModelChecker<'a, S> {
             cycle: VecDeque::new(),
         };
         let found = self.property.initial_states().iter().any(|property_state| {
-            search.dfs1_property_transitions(&self.property, 0, property_state)
+            !search.system.aborted()
+                && search.dfs1_property_transitions(&self.property, 0, property_state)
         });
+        if search.system.aborted() {
+            return None;
+        }
         found.then(|| Counterexample {
             lead_in: search.path.into_iter().collect(),
             cycle: search.cycle.into_iter().collect(),
@@ -117,17 +131,26 @@ impl System for RewriteSystem<'_, '_, '_, '_, '_> {
         if self.fault.is_some() {
             return None;
         }
+        let max_states = self.runtime.step_budget_max_states();
         let successor = {
             let mut context = ActiveGraphContext {
                 runtime: &mut *self.runtime,
                 signature: self.signature,
                 descent: &mut *self.descent,
             };
-            self.graph.get_next_state(&mut context, state, transition)
+            self.graph
+                .get_next_state(&mut context, state, transition, max_states)
         };
         match successor {
-            Ok(Some(successor)) => return Some(successor.state),
-            Ok(None) => {}
+            Ok(GetNextOutcome::Successor(successor)) => return Some(successor.state),
+            Ok(GetNextOutcome::Exhausted) => {}
+            Ok(GetNextOutcome::StateCapPruned) => {
+                self.fault = Some(ReducerFault::state_limit_exceeded(
+                    self.graph.len(),
+                    max_states.unwrap_or_default(),
+                ));
+                return None;
+            }
             Err(fault) => {
                 self.fault = Some(fault);
                 return None;
@@ -166,6 +189,20 @@ impl System for RewriteSystem<'_, '_, '_, '_, '_> {
                 false
             }
         }
+    }
+    fn tick(&mut self) -> bool {
+        if self.fault.is_some() {
+            return false;
+        }
+        if let Err(fault) = self.runtime.tick_step_budget(1) {
+            self.fault = Some(fault);
+            return false;
+        }
+        true
+    }
+
+    fn aborted(&self) -> bool {
+        self.fault.is_some()
     }
 }
 
@@ -268,6 +305,13 @@ pub(crate) fn check_rewrite_system(
     let initial_root = runtime.root(*initial);
     let negated = runtime.make_free(signature, hooks.temporal.not_symbol, vec![*property]);
     let negated = runtime.reduce_or_defer_fault(signature, negated, descent);
+    if runtime.has_reducer_fault() {
+        return None;
+    }
+    if let Some(0) = runtime.step_budget_max_states() {
+        runtime.defer_reducer_fault(ReducerFault::state_limit_exceeded(0, 0));
+        return None;
+    }
     let formula = build_formula(&*runtime, &hooks.temporal, negated)?;
     let bdd = BddContext::new(formula.propositions_len());
     let graph = StateGraph::new(initial_root, *initial);
@@ -321,19 +365,31 @@ impl<S: System> Search<'_, S> {
         system_state: usize,
         property_state: usize,
     ) -> bool {
+        if !self.system.tick() {
+            return false;
+        }
         self.intersection_states[system_state]
             .dfs1_seen
             .insert(property_state);
         for transition in 0.. {
+            if self.system.aborted() {
+                return false;
+            }
             let Some(next) = self.system.get_next_state(system_state, transition) else {
                 break;
             };
+            if self.system.aborted() {
+                return false;
+            }
             if next >= self.intersection_states.len() {
                 self.intersection_states
                     .resize_with(next + 1, StateSet::default);
             }
             if self.dfs1_property_transitions(property, next, property_state) {
                 return true;
+            }
+            if self.system.aborted() {
+                return false;
             }
         }
         false
@@ -345,8 +401,18 @@ impl<S: System> Search<'_, S> {
         system_state: usize,
         property_state: usize,
     ) -> bool {
+        if !self.system.tick() {
+            return false;
+        }
         for (&new_property_state, formula) in property.transitions(property_state) {
-            if self.satisfies_propositional_formula(system_state, formula)
+            if self.system.aborted() {
+                return false;
+            }
+            let holds = self.satisfies_propositional_formula(system_state, formula);
+            if self.system.aborted() {
+                return false;
+            }
+            if holds
                 && !self.intersection_states[system_state]
                     .dfs1_seen
                     .contains(new_property_state)
@@ -355,14 +421,21 @@ impl<S: System> Search<'_, S> {
                     .on_dfs1_stack
                     .insert(new_property_state);
                 if self.dfs1_system_transitions(property, system_state, new_property_state)
-                    || (property.is_accepting(new_property_state)
+                    || (!self.system.aborted()
+                        && property.is_accepting(new_property_state)
                         && self.dfs2_system_transitions(property, system_state, new_property_state))
                 {
+                    if self.system.aborted() {
+                        return false;
+                    }
                     self.path.push_front(system_state);
                     if self.cycle_state == Some((system_state, new_property_state)) {
                         std::mem::swap(&mut self.cycle, &mut self.path);
                     }
                     return true;
+                }
+                if self.system.aborted() {
+                    return false;
                 }
                 self.intersection_states[system_state]
                     .on_dfs1_stack
@@ -378,19 +451,31 @@ impl<S: System> Search<'_, S> {
         system_state: usize,
         property_state: usize,
     ) -> bool {
+        if !self.system.tick() {
+            return false;
+        }
         self.intersection_states[system_state]
             .dfs2_seen
             .insert(property_state);
         for transition in 0.. {
+            if self.system.aborted() {
+                return false;
+            }
             let Some(next) = self.system.get_next_state(system_state, transition) else {
                 break;
             };
+            if self.system.aborted() {
+                return false;
+            }
             assert!(
                 next < self.intersection_states.len(),
                 "DFS2 discovered a new system state"
             );
             if self.dfs2_property_transitions(property, next, property_state) {
                 return true;
+            }
+            if self.system.aborted() {
+                return false;
             }
         }
         false
@@ -402,8 +487,18 @@ impl<S: System> Search<'_, S> {
         system_state: usize,
         property_state: usize,
     ) -> bool {
+        if !self.system.tick() {
+            return false;
+        }
         for (&new_property_state, formula) in property.transitions(property_state) {
-            if self.satisfies_propositional_formula(system_state, formula) {
+            if self.system.aborted() {
+                return false;
+            }
+            let holds = self.satisfies_propositional_formula(system_state, formula);
+            if self.system.aborted() {
+                return false;
+            }
+            if holds {
                 if self.intersection_states[system_state]
                     .on_dfs1_stack
                     .contains(new_property_state)
@@ -416,6 +511,9 @@ impl<S: System> Search<'_, S> {
                     .contains(new_property_state)
                     && self.dfs2_system_transitions(property, system_state, new_property_state)
                 {
+                    if self.system.aborted() {
+                        return false;
+                    }
                     self.path.push_front(system_state);
                     return true;
                 }

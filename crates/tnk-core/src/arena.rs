@@ -141,6 +141,15 @@ impl<T> Arena<T> {
         }
     }
 
+    /// Visit every currently occupied entry mutably in slot order.
+    pub(crate) fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        for slot in &mut self.slots {
+            if let Slot::Occupied(v) = slot {
+                f(v);
+            }
+        }
+    }
+
     /// Borrow `id` if it is live, else `None`. **Release caveat:** with the generational check
     /// compiled out, a *stale* handle whose slot was freed and then recycled reads as `Some` (the
     /// recycled node), so this is not a reliable cross-GC liveness probe in release — pin live nodes

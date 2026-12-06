@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 use tnk_core::Nat;
 use tnk_core::dag::{DagId, NaValue, NodeRepr};
+use tnk_core::engine::Engine;
 use tnk_core::smt::SmtNumber;
 use tnk_core::sort::KindId;
 use tnk_core::symbol::SymbolId;
@@ -83,8 +84,20 @@ const PRETTY_PRINT_OPTIONS: PrintOptions = PrintOptions {
 /// Render `d` (a reduced node) as round-trippable plain text: `parse(print_raw(t)) == t`. Iter counts
 /// ≥ 2 print in compact power form and negation as `- n`, both forms our parser reads back.
 pub fn print_raw(m: &BuiltModule, i: &Interner, d: DagId) -> String {
+    print_raw_with_engine(m, &m.engine, i, d)
+}
+
+/// Render `d` from `engine` (possibly a forked child runtime sharing `m`'s syntax) as
+/// round-trippable plain text.
+pub fn print_raw_with_engine(
+    m: &BuiltModule,
+    engine: &Engine,
+    i: &Interner,
+    d: DagId,
+) -> String {
     Printer {
         m,
+        engine,
         i,
         faithful: false,
         color: false,
@@ -97,8 +110,21 @@ pub fn print_raw(m: &BuiltModule, i: &Interner, d: DagId) -> String {
 /// Render `d` for interactive display using compact iterations and negated numerals, with optional
 /// ANSI syntax coloring.
 pub fn print_pretty(m: &BuiltModule, i: &Interner, d: DagId, color: bool) -> String {
+    print_pretty_with_engine(m, &m.engine, i, d, color)
+}
+
+/// Render `d` from `engine` (possibly a forked child runtime sharing `m`'s syntax) for interactive
+/// display.
+pub fn print_pretty_with_engine(
+    m: &BuiltModule,
+    engine: &Engine,
+    i: &Interner,
+    d: DagId,
+    color: bool,
+) -> String {
     Printer {
         m,
+        engine,
         i,
         faithful: true,
         color,
@@ -118,6 +144,7 @@ pub fn print_pretty_with_variables(
 ) -> String {
     Printer {
         m,
+        engine: &m.engine,
         i,
         faithful: true,
         color,
@@ -138,6 +165,7 @@ pub fn print_with_options(
 ) -> String {
     Printer {
         m,
+        engine: &m.engine,
         i,
         faithful: true,
         color: false,
@@ -157,6 +185,7 @@ pub fn print_qid_tokens_with_options(
     let chunks = {
         let printer = Printer {
             m,
+            engine: &m.engine,
             i,
             faithful: true,
             color: false,
@@ -184,6 +213,7 @@ pub fn print_qid_tokens_with_options(
 pub fn print_term(m: &BuiltModule, i: &Interner, t: &Term, vars: &[String], color: bool) -> String {
     Printer {
         m,
+        engine: &m.engine,
         i,
         faithful: true,
         color,
@@ -199,6 +229,7 @@ pub fn print_term(m: &BuiltModule, i: &Interner, t: &Term, vars: &[String], colo
 /// for a [`Term`] walk and is empty for a DAG walk.
 struct Printer<'a> {
     m: &'a BuiltModule,
+    engine: &'a Engine,
     i: &'a Interner,
     faithful: bool,
     color: bool,
@@ -501,9 +532,9 @@ impl<'a> Printer<'a> {
         top_level: bool,
         out: &mut Vec<Work<'a, 't>>,
     ) {
-        let symbol = self.m.engine.node(d).symbol();
+        let symbol = self.engine.node(d).symbol();
         let leaf = {
-            let node = self.m.engine.node(d);
+            let node = self.engine.node(d);
             match node.repr() {
                 NodeRepr::App => None,
                 // A count-1 iteration that does not print as a numeral is the ordinary application
@@ -552,7 +583,7 @@ impl<'a> Printer<'a> {
                         format!(
                             "{}:{}",
                             base,
-                            self.m.engine.sorts().name(self.m.engine.sort_of(d))
+                            self.engine.sorts().name(self.engine.sort_of(d))
                         )
                     } else {
                         base.to_string()
@@ -611,7 +642,7 @@ impl<'a> Printer<'a> {
                 }
             }
             None => {
-                let children: Vec<DagId> = self.m.engine.node(d).children().collect();
+                let children: Vec<DagId> = self.engine.node(d).children().collect();
                 // Interactive mode prints a negated positive numeral compactly; raw mode uses normal mixfix
                 // negation so its output reparses.
                 if self.faithful
@@ -686,15 +717,14 @@ impl<'a> Printer<'a> {
     /// every declaration is kind-level (a `poly` range, `~>`, an explicit `[K]` range), by the kind's
     /// first maximal sort.
     fn qualifier_sort(&self, d: DagId) -> &'a str {
-        let sorts = self.m.engine.sorts();
-        let sort = self.m.engine.sort_of(d);
+        let sorts = self.engine.sorts();
+        let sort = self.engine.sort_of(d);
         if !sorts.sort(sort).is_error {
             return sorts.name(sort);
         }
         let chosen = self
-            .m
             .engine
-            .symbol_declarations(self.m.engine.node(d).symbol())
+            .symbol_declarations(self.engine.node(d).symbol())
             .into_iter()
             .map(|(_, range)| range)
             .filter(|&range| !sorts.sort(range).is_error)
@@ -744,7 +774,7 @@ impl<'a> Printer<'a> {
         arg_rk: bool,
         out: &mut Vec<Work<'a, 't>>,
     ) {
-        let command_arguments = self.m.engine.symbol(symbol).is_meta_operation();
+        let command_arguments = self.engine.symbol(symbol).is_meta_operation();
         if !self.options.mixfix {
             let cat = if children.is_empty() {
                 Cat::Lit
@@ -752,7 +782,7 @@ impl<'a> Printer<'a> {
                 Cat::Op
             };
             self.layout_prefix_name(
-                Cow::Borrowed(self.m.engine.symbol(symbol).name()),
+                Cow::Borrowed(self.engine.symbol(symbol).name()),
                 self.m.syntax.get(&symbol),
                 cat,
                 out,
@@ -765,7 +795,7 @@ impl<'a> Printer<'a> {
         let Some(syn) = self.m.syntax.get(&symbol) else {
             // No recorded syntax (should not happen for a user op): prefix-print with the kernel name.
             self.layout_prefix_name(
-                Cow::Borrowed(self.m.engine.symbol(symbol).name()),
+                Cow::Borrowed(self.engine.symbol(symbol).name()),
                 None,
                 Cat::Op,
                 out,
@@ -1041,7 +1071,7 @@ impl<'a> Printer<'a> {
         rcap: Cap,
         _pos: usize,
     ) -> (Cap, Cap) {
-        let sorts = self.m.engine.sorts();
+        let sorts = self.engine.sorts();
         if k == 0 && left_bare {
             let rc = Cap {
                 prec: pg.prec,
@@ -1098,7 +1128,7 @@ impl<'a> Printer<'a> {
 
     /// Whether an abutting same-kind token can capture a bare operator end under its gather bound.
     fn captures(&self, syn: &SymbolSyntax, gather: &[u32], lcap: Cap, rcap: Cap) -> bool {
-        let sorts = self.m.engine.sorts();
+        let sorts = self.engine.sorts();
         let nr_args = syn.domain.len();
         let left_bare = matches!(syn.frags.first(), Some(Frag::Hole));
         let right_bare = matches!(syn.frags.last(), Some(Frag::Hole));
@@ -1197,7 +1227,7 @@ impl<'a> Printer<'a> {
     fn is_nonzero_nat_item(&self, item: Item<'_>) -> bool {
         match item {
             Item::Dag(d) => {
-                let node = self.m.engine.node(d);
+                let node = self.engine.node(d);
                 self.m.nat_succ == Some(node.symbol())
                     && matches!(node.repr(), NodeRepr::Iter { arg, .. } if self.is_zero(arg))
             }
@@ -1210,7 +1240,7 @@ impl<'a> Printer<'a> {
 
     /// Whether `arg` is the module's zero constant (so a successor over it is a numeral).
     fn is_zero(&self, arg: DagId) -> bool {
-        self.m.nat_zero == Some(self.m.engine.node(arg).symbol())
+        self.m.nat_zero == Some(self.engine.node(arg).symbol())
     }
 
     fn is_zero_term(&self, arg: &Term) -> bool {
@@ -1251,14 +1281,13 @@ impl<'a> Printer<'a> {
     fn canonical_name(&self, symbol: SymbolId) -> String {
         match self.m.syntax.get(&symbol) {
             Some(syn) => syn.frags.iter().map(|f| self.frag_text(f)).collect(),
-            None => self.m.engine.symbol(symbol).name().to_string(),
+            None => self.engine.symbol(symbol).name().to_string(),
         }
     }
 
     fn smt_number_text(&self, symbol: SymbolId, number: &SmtNumber) -> String {
         let range = self.m.syntax[&symbol].range;
         let kind = self
-            .m
             .engine
             .smt_type(range)
             .expect("SMT number symbol without range metadata");
@@ -1275,7 +1304,7 @@ impl<'a> Printer<'a> {
 
     /// Return the decimal value of a strictly positive `s^count(0)` numeral.
     fn pos_nat_decimal(&self, d: DagId) -> Option<String> {
-        let node = self.m.engine.node(d);
+        let node = self.engine.node(d);
         match node.repr() {
             NodeRepr::Iter { count, arg }
                 if self.m.nat_succ == Some(node.symbol()) && self.is_zero(arg) =>
@@ -1323,9 +1352,9 @@ impl<'a> Printer<'a> {
         if let Some(n) = self.pos_nat_decimal(d) {
             return Some(n);
         }
-        let symbol = self.m.engine.node(d).symbol();
+        let symbol = self.engine.node(d).symbol();
         if self.m.minus_sym == Some(symbol) {
-            let children: Vec<DagId> = self.m.engine.node(d).children().collect();
+            let children: Vec<DagId> = self.engine.node(d).children().collect();
             if let [only] = children.as_slice() {
                 return self.pos_nat_decimal(*only).map(|n| format!("-{n}"));
             }

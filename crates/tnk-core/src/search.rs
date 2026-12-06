@@ -125,11 +125,36 @@ impl GraphContext for Engine {
     }
 }
 
+/// Outcome of an exhaustive or bounded [`Search`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchVerdict {
+    /// Exhausted the reachable search space without pruning by depth or state cap and found no
+    /// qualifying solutions.
+    Proven,
+    /// Explored up to the configured depth or state bound without finding a solution, with at
+    /// least one branch pruned by those bounds.
+    BoundedOk {
+        depth_pruned: bool,
+        state_cap_pruned: bool,
+    },
+    /// At least one matching goal state was yielded.
+    Counterexample,
+    /// Search has neither produced a solution nor finished exploring the graph.
+    Incomplete,
+}
+
 /// One ordinal successor returned by [`StateGraph::get_next_state`].
 pub(crate) struct GraphSuccessor {
     pub(crate) state: usize,
     /// True only when committing this rewrite result inserted a new canonical state.
     pub(crate) discovered: bool,
+}
+
+/// Outcome of requesting ordinal transition `transition` from `StateGraph`.
+pub(crate) enum GetNextOutcome {
+    Successor(GraphSuccessor),
+    Exhausted,
+    StateCapPruned,
 }
 
 struct RawSuccessorCheckpoint {
@@ -180,26 +205,27 @@ impl StateGraph {
     }
 
     /// Return distinct successor `transition` in first-result order, lazily committing raw rule
-    /// applications until that ordinal exists or the source is exhausted. Duplicate rewrites still
-    /// count and add their rule ids to the shared forward arc.
+    /// applications until that ordinal exists, the source is exhausted, or `max_states` would be
+    /// exceeded by committing a brand-new canonical state.
     pub(crate) fn get_next_state<C: GraphContext>(
         &mut self,
         context: &mut C,
         state: usize,
         transition: usize,
-    ) -> Result<Option<GraphSuccessor>, ReducerFault> {
+        max_states: Option<usize>,
+    ) -> Result<GetNextOutcome, ReducerFault> {
         let Some(source) = self.states.get(state) else {
-            return Ok(None);
+            return Ok(GetNextOutcome::Exhausted);
         };
         if let Some(&target) = source.successor_order.get(transition) {
-            return Ok(Some(GraphSuccessor {
+            return Ok(GetNextOutcome::Successor(GraphSuccessor {
                 state: target,
                 discovered: false,
             }));
         }
         loop {
             if self.states[state].expanded {
-                return Ok(None);
+                return Ok(GetNextOutcome::Exhausted);
             }
             if self.states[state].raw.is_none() {
                 let term = self.states[state].term;
@@ -222,7 +248,7 @@ impl StateGraph {
             };
             context.graph_replay_rewrites(tail_rewrites);
             let Some(next) = next else {
-                return Ok(None);
+                return Ok(GetNextOutcome::Exhausted);
             };
             context.graph_replay_rewrites(next.enumeration_rewrites);
             let (rule_id, successor) = (next.rule_id, next.term);
@@ -233,6 +259,9 @@ impl StateGraph {
             let (target, discovered) = match existing {
                 Some(target) => (target, false),
                 None => {
+                    if max_states.is_some_and(|cap| self.states.len() >= cap) {
+                        return Ok(GetNextOutcome::StateCapPruned);
+                    }
                     let target = self.states.len();
                     let depth = self.states[state].depth + 1;
                     let root = context.graph_root(reduced);
@@ -263,7 +292,7 @@ impl StateGraph {
             }
             self.states[state].successor_order.push(target);
             debug_assert_eq!(self.states[state].successor_order.len() - 1, transition);
-            return Ok(Some(GraphSuccessor {
+            return Ok(GetNextOutcome::Successor(GraphSuccessor {
                 state: target,
                 discovered,
             }));
@@ -410,6 +439,9 @@ pub struct Search {
     goal_nr_vars: u32,
     such_that: Vec<CompiledFragment>,
     max_depth: Option<u32>,
+    max_states: Option<usize>,
+    depth_pruned: bool,
+    state_cap_pruned: bool,
     /// Discovered, not-yet-expanded state indices (BFS order = index order).
     frontier: VecDeque<usize>,
     /// The state mid-expansion (lazy successor generation), if any.
@@ -427,7 +459,7 @@ impl Search {
     /// Seed the graph with the reduced initial term as state 0. The initial reduction's rewrites are
     /// already in the engine counter; per-solution snapshots are read live (see [`queue_solutions`]).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub(crate) fn new_with_bounds(
         root: RootGuard,
         term: DagId,
         goal: LhsAutomaton,
@@ -435,6 +467,7 @@ impl Search {
         such_that: Vec<CompiledFragment>,
         arrow: Arrow,
         max_depth: Option<u32>,
+        max_states: Option<usize>,
     ) -> Self {
         Search {
             graph: StateGraph::new(root, term),
@@ -443,6 +476,9 @@ impl Search {
             goal_nr_vars,
             such_that,
             max_depth,
+            max_states,
+            depth_pruned: false,
+            state_cap_pruned: false,
             frontier: VecDeque::from([0]),
             expanding: None,
             pending: VecDeque::new(),
@@ -454,6 +490,47 @@ impl Search {
 
     pub fn states(&self) -> usize {
         self.graph.len()
+    }
+
+    pub fn max_states(&self) -> Option<usize> {
+        self.max_states
+    }
+
+    pub fn set_max_states(&mut self, max_states: Option<usize>) {
+        self.max_states = max_states;
+    }
+
+    pub fn depth_pruned(&self) -> bool {
+        self.depth_pruned
+    }
+
+    pub fn state_cap_pruned(&self) -> bool {
+        self.state_cap_pruned
+    }
+
+    pub fn is_exhausted(&self) -> bool {
+        self.tested_initial
+            && self.frontier.is_empty()
+            && self.expanding.is_none()
+            && self.pending.is_empty()
+            && self.fault.is_none()
+    }
+
+    /// Classify the search outcome, distinguishing an exhaustive `Proven` result from
+    /// `BoundedOk` when `max_depth` or `max_states` truncated exploration.
+    pub fn verdict(&self) -> SearchVerdict {
+        if self.solution_count > 0 {
+            SearchVerdict::Counterexample
+        } else if self.depth_pruned || self.state_cap_pruned {
+            SearchVerdict::BoundedOk {
+                depth_pruned: self.depth_pruned,
+                state_cap_pruned: self.state_cap_pruned,
+            }
+        } else if self.is_exhausted() {
+            SearchVerdict::Proven
+        } else {
+            SearchVerdict::Incomplete
+        }
     }
 
     /// Return the next solution, generating only enough of the BFS to find it. Panics on reducer
@@ -475,6 +552,8 @@ impl Search {
         let graph_checkpoint = self.graph.checkpoint(engine);
         let solution_count = self.solution_count;
         let tested_initial = self.tested_initial;
+        let depth_pruned = self.depth_pruned;
+        let state_cap_pruned = self.state_cap_pruned;
         match self.try_next_solution_inner(engine) {
             Ok(solution) => Ok(solution),
             Err(fault) => {
@@ -482,6 +561,8 @@ impl Search {
                 self.graph.restore(graph_checkpoint);
                 self.solution_count = solution_count;
                 self.tested_initial = tested_initial;
+                self.depth_pruned = depth_pruned;
+                self.state_cap_pruned = state_cap_pruned;
                 self.frontier.clear();
                 self.expanding = None;
                 self.pending.clear();
@@ -514,6 +595,7 @@ impl Search {
     /// Advance the lazy BFS by one quantum: generate the next successor of the state under expansion, or
     /// move on to the next frontier state. Returns `false` when the reachable space is exhausted.
     fn step(&mut self, engine: &mut Engine) -> Result<bool, ReducerFault> {
+        engine.tick_step_budget(1)?;
         if self.expanding.is_none() {
             // Take the next frontier state to expand. Handle one state per call (returning `true` for
             // progress) so a queued solution is never lost to an exhaustion `false` in the same call.
@@ -521,6 +603,11 @@ impl Search {
                 return Ok(false);
             };
             if !self.may_expand(state) {
+                let depth = self.graph.state_depth(state);
+                let stopped_by_arrow_one = self.arrow == Arrow::One && depth >= 1;
+                if self.max_depth.is_some_and(|md| depth >= md) && !stopped_by_arrow_one {
+                    self.depth_pruned = true;
+                }
                 return Ok(true);
             }
             self.expanding = Some(Expanding { state, cursor: 0 });
@@ -529,14 +616,22 @@ impl Search {
         let expanding = self.expanding.as_mut().expect("expansion initialized");
         let source = expanding.state;
         let transition = expanding.cursor;
-        match self.graph.get_next_state(engine, source, transition)? {
-            None => {
+        match self
+            .graph
+            .get_next_state(engine, source, transition, self.max_states)?
+        {
+            GetNextOutcome::Exhausted => {
                 self.expanding = None;
                 if transition == 0 {
                     self.test_normal_form(engine, source)?;
                 }
             }
-            Some(successor) => {
+            GetNextOutcome::StateCapPruned => {
+                self.state_cap_pruned = true;
+                self.expanding = None;
+                self.frontier.clear();
+            }
+            GetNextOutcome::Successor(successor) => {
                 expanding.cursor += 1;
                 if successor.discovered {
                     self.frontier.push_back(successor.state);
