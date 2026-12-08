@@ -4,13 +4,13 @@
 //! corresponding reduce, rewrite, search, match, strategy, SMT, variant, or narrowing operation.
 //! Session state and presentation remain in `tnk-session`.
 
-use crate::build_term::{VarIndex, build_dag, build_logic_dag, build_term};
+use crate::build_term::{VarIndex, build_dag, build_logic_dag, build_term, variable_base_name};
 use crate::cfparser::compile::CompiledGrammar;
 use crate::cfparser::forest::PTree;
 use crate::cfparser::{ParseEffort, earley, forest};
 use crate::grammar::build::build_grammar;
 use crate::grammar::{Action, GSym, Nt, NtType, Terminal};
-use crate::lex::{Frag, Interner, TokKind, Token, tokenize};
+use crate::lex::{Frag, Interner, Sym, TokKind, Token, tokenize};
 use crate::oo_complete;
 use crate::pretty::{
     print_pretty, print_pretty_with_engine, print_pretty_with_variables, print_raw_with_engine,
@@ -32,10 +32,210 @@ use tnk_core::search::{Arrow, Search};
 use tnk_core::smt_search::SmtSearch;
 use tnk_core::sort::{KindId, SortId};
 use tnk_core::symbol::SymbolId;
-use tnk_core::term::{ConditionFragment, Equation, Membership, Term};
+use tnk_core::term::{ConditionFragment, Equation, Membership, Term, Var};
 use tnk_core::variant::{
     VariantEquation, VariantMode, VariantSearch, compile_variant_equation, term_from_dag_slots,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StmtSigKind {
+    Eq,
+    Mb,
+    Rule,
+}
+
+/// Source-token fingerprint of a statement as parsed in its home module. Any flattener token rewrite
+/// (such as variable-shadowing inlining `X` → `X:Bool`) changes a token `Sym` and forces fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StmtTokenSig {
+    kind: StmtSigKind,
+    lhs_syms: Vec<Sym>,
+    rhs_or_sort_syms: Vec<Sym>,
+    cond_syms: Option<Vec<Sym>>,
+    owise: bool,
+    variant: bool,
+    nonexec: bool,
+    narrowing: bool,
+    label: Option<String>,
+}
+
+impl StmtTokenSig {
+    fn from_statement(stmt: &Statement) -> Self {
+        match stmt {
+            Statement::Eq {
+                lhs,
+                rhs,
+                cond,
+                owise,
+                variant,
+                nonexec,
+                label,
+            } => Self {
+                kind: StmtSigKind::Eq,
+                lhs_syms: lhs.iter().map(|t| t.sym).collect(),
+                rhs_or_sort_syms: rhs.iter().map(|t| t.sym).collect(),
+                cond_syms: cond
+                    .as_ref()
+                    .map(|c| c.iter().map(|t| t.sym).collect()),
+                owise: *owise,
+                variant: *variant,
+                nonexec: *nonexec,
+                narrowing: false,
+                label: label.clone(),
+            },
+            Statement::Mb {
+                lhs,
+                sort,
+                cond,
+                nonexec,
+                label,
+            } => Self {
+                kind: StmtSigKind::Mb,
+                lhs_syms: lhs.iter().map(|t| t.sym).collect(),
+                rhs_or_sort_syms: sort.iter().map(|t| t.sym).collect(),
+                cond_syms: cond
+                    .as_ref()
+                    .map(|c| c.iter().map(|t| t.sym).collect()),
+                owise: false,
+                variant: false,
+                nonexec: *nonexec,
+                narrowing: false,
+                label: label.clone(),
+            },
+            Statement::Rule {
+                label,
+                lhs,
+                rhs,
+                cond,
+                nonexec,
+                narrowing,
+            } => Self {
+                kind: StmtSigKind::Rule,
+                lhs_syms: lhs.iter().map(|t| t.sym).collect(),
+                rhs_or_sort_syms: rhs.iter().map(|t| t.sym).collect(),
+                cond_syms: cond
+                    .as_ref()
+                    .map(|c| c.iter().map(|t| t.sym).collect()),
+                owise: false,
+                variant: false,
+                nonexec: *nonexec,
+                narrowing: *narrowing,
+                label: label.clone(),
+            },
+        }
+    }
+
+    fn matches_statement(&self, stmt: &Statement) -> bool {
+        fn tokens_match(tokens: &[Token], syms: &[Sym]) -> bool {
+            tokens.len() == syms.len()
+                && tokens.iter().zip(syms).all(|(t, &s)| t.sym == s)
+        }
+        fn cond_matches(cond: &Option<Vec<Token>>, syms: &Option<Vec<Sym>>) -> bool {
+            match (cond, syms) {
+                (None, None) => true,
+                (Some(tokens), Some(syms)) => tokens_match(tokens, syms),
+                _ => false,
+            }
+        }
+        match stmt {
+            Statement::Eq {
+                lhs,
+                rhs,
+                cond,
+                owise,
+                variant,
+                nonexec,
+                label,
+            } => {
+                self.kind == StmtSigKind::Eq
+                    && self.owise == *owise
+                    && self.variant == *variant
+                    && self.nonexec == *nonexec
+                    && !self.narrowing
+                    && self.label == *label
+                    && tokens_match(lhs, &self.lhs_syms)
+                    && tokens_match(rhs, &self.rhs_or_sort_syms)
+                    && cond_matches(cond, &self.cond_syms)
+            }
+            Statement::Mb {
+                lhs,
+                sort,
+                cond,
+                nonexec,
+                label,
+            } => {
+                self.kind == StmtSigKind::Mb
+                    && !self.owise
+                    && !self.variant
+                    && self.nonexec == *nonexec
+                    && !self.narrowing
+                    && self.label == *label
+                    && tokens_match(lhs, &self.lhs_syms)
+                    && tokens_match(sort, &self.rhs_or_sort_syms)
+                    && cond_matches(cond, &self.cond_syms)
+            }
+            Statement::Rule {
+                label,
+                lhs,
+                rhs,
+                cond,
+                nonexec,
+                narrowing,
+            } => {
+                self.kind == StmtSigKind::Rule
+                    && !self.owise
+                    && !self.variant
+                    && self.nonexec == *nonexec
+                    && self.narrowing == *narrowing
+                    && self.label == *label
+                    && tokens_match(lhs, &self.lhs_syms)
+                    && tokens_match(rhs, &self.rhs_or_sort_syms)
+                    && cond_matches(cond, &self.cond_syms)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum OwnParsedStmtBody {
+    Eq {
+        lhs: Term,
+        rhs: Term,
+        condition: Vec<ConditionFragment>,
+        var_names: Vec<String>,
+        var_sorts: Vec<SortId>,
+        owise: bool,
+        variant: bool,
+        label: Option<String>,
+    },
+    Mb {
+        lhs: Term,
+        sort: SortId,
+        condition: Vec<ConditionFragment>,
+        var_names: Vec<String>,
+        var_sorts: Vec<SortId>,
+        label: Option<String>,
+    },
+    Rule {
+        lhs: Term,
+        rhs: Term,
+        condition: Vec<ConditionFragment>,
+        var_names: Vec<String>,
+        var_sorts: Vec<SortId>,
+        label: Option<String>,
+        nonexec: bool,
+        narrowing: bool,
+    },
+}
+
+/// Pre-normalized, source-aligned parsed AST for one of a module's own statements, captured before
+/// engine registration so downstream importers can remap its `Term` and `ConditionFragment` trees
+/// directly without cloning the home grammar or re-running Earley.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnParsedStmt {
+    sig: StmtTokenSig,
+    body: OwnParsedStmtBody,
+}
 
 /// A fully loaded module: its kernel state (signature + statements) and its mixfix grammar (for parsing
 /// command/REPL terms).
@@ -49,6 +249,9 @@ pub struct LoadedModule {
     pub strategy_grammars: HashMap<String, CompiledGrammar>,
     /// Cached module-wide SMT-rewrite eligibility.
     pub smt_rewrite_valid: bool,
+    /// Source-aligned pre-normalized ASTs for this module's own statements (`None` for skipped,
+    /// dropped, object-completed, or connective-fallback statements).
+    pub(crate) own_parsed_statements: Vec<Option<OwnParsedStmt>>,
 }
 
 /// Typed failure from the reflected-module build transaction. Ordinary syntax/build diagnostics remain
@@ -156,6 +359,12 @@ impl LoadedModule {
         color: bool,
     ) -> String {
         print_pretty_with_engine(&self.built, engine, i, d, color)
+    }
+
+    /// Drop cached pre-parsed ASTs for this module's own statements. Downstream importers will then
+    /// fall back to remapping `self.grammar` and reparsing imported statements from tokens.
+    pub fn clear_own_parsed_statements(&mut self) {
+        self.own_parsed_statements.clear();
     }
 }
 
@@ -310,7 +519,8 @@ where
         build_module_with_host_catalogs(pm, interner, host_functions, host_effects)?;
     let grammar = CompiledGrammar::compile(&build_grammar(&built, interner));
     install_identities(&mut built, &grammar, interner)?;
-    let diagnostics = load_statements_before_host_bindings(pm, &mut built, &grammar, interner)?;
+    let (diagnostics, own_parsed_statements) =
+        load_statements_before_host_bindings(pm, &mut built, &grammar, interner)?;
     install_inline_statements(&mut built, interner)?;
     bind_pending_host_bindings(&mut built)?;
     normalize_narrowing_traces(&mut built, interner).map_err(LoadedModuleBuildError::Reducer)?;
@@ -327,6 +537,7 @@ where
         diagnostics,
         strategy_grammars: HashMap::new(),
         smt_rewrite_valid,
+        own_parsed_statements,
     })
 }
 
@@ -488,8 +699,11 @@ pub fn try_build_loaded_module_homed_traced_with_host_catalogs<'m>(
         build_module_with_host_catalogs(pm, interner, host_functions, host_effects)?;
     let grammar = CompiledGrammar::compile(&build_grammar(&built, interner));
     install_identities(&mut built, &grammar, interner)?;
-    let (trace_refs, diagnostics) =
-        load_statements_homed(pm, &mut built, &grammar, homes, home_mod, interner)?;
+    let LoadedStatements {
+        trace_refs,
+        diagnostics,
+        own_parsed: own_parsed_statements,
+    } = load_statements_homed_with_own_ast(pm, &mut built, &grammar, homes, home_mod, interner)?;
     normalize_narrowing_traces(&mut built, interner).map_err(LoadedModuleBuildError::Reducer)?;
     built
         .engine
@@ -517,6 +731,7 @@ pub fn try_build_loaded_module_homed_traced_with_host_catalogs<'m>(
         diagnostics,
         strategy_grammars,
         smt_rewrite_valid,
+        own_parsed_statements,
     };
     // Each strategy command compiles the strategy program anew; report once per build, with the statement
     // diagnostics, the definitions that compilation drops as invalid.
@@ -556,6 +771,429 @@ pub(crate) fn install_identities(
     Ok(())
 }
 
+/// Precomputed symbol and sort homomorphism from an already-built home module onto an importing
+/// flattened module, verified total over every semantic action in `home.grammar.prods`.
+///
+/// Built once per imported home module without cloning `home.grammar`. If every guard holds for an
+/// imported statement, the loader remaps its cached [`OwnParsedStmt`] AST directly through this
+/// table; only when a statement falls back to Earley reparsing does [`Self::materialize_grammar`]
+/// lazily clone and remap `home.grammar`.
+struct HomeAstRemapper {
+    sort_map: HashMap<SortId, SortId>,
+    declared_sort_map: HashMap<SortId, SortId>,
+    sym_map: HashMap<SymbolId, SymbolId>,
+    anchors_match: bool,
+}
+
+impl HomeAstRemapper {
+    fn new(home: &LoadedModule, flat: &BuiltModule) -> Option<Self> {
+        let hsorts = home.built.engine.sorts();
+        let fsorts = flat.engine.sorts();
+        // home kind → flat kind, via any declared sort the two modules share by name (a plain
+        // import copies home's sorts verbatim, so every home kind has such a witness).
+        let mut kind_map: HashMap<KindId, KindId> = HashMap::new();
+        let mut declared_sort_map: HashMap<SortId, SortId> =
+            HashMap::with_capacity(home.built.sorts.len());
+        let mut sort_map: HashMap<SortId, SortId> =
+            HashMap::with_capacity(hsorts.num_sorts());
+        for (name, &hsort) in &home.built.sorts {
+            if let Some(&fsort) = flat.sorts.get(name) {
+                declared_sort_map.insert(hsort, fsort);
+                sort_map.insert(hsort, fsort);
+                kind_map
+                    .entry(hsorts.kind_of(hsort))
+                    .or_insert_with(|| fsorts.kind_of(fsort));
+            }
+        }
+        // Map error/kind sorts and any declared sort absent by name in `flat` via its kind's
+        // error sort, matching `remap_home_grammar`'s exact semantics.
+        for hk in hsorts.kinds() {
+            if let Some(&fk) = kind_map.get(&hk) {
+                sort_map.insert(hsorts.error_sort(hk), fsorts.error_sort(fk));
+            }
+        }
+        for &hsort in home.built.sorts.values() {
+            if !sort_map.contains_key(&hsort)
+                && let Some(&fk) = kind_map.get(&hsorts.kind_of(hsort))
+            {
+                sort_map.insert(hsort, fsorts.error_sort(fk));
+            }
+        }
+
+        // flat operator table keyed by intrinsic identity (name, domain kinds, range kind).
+        let mut flat_by_profile: HashMap<(&str, Vec<KindId>, KindId), SymbolId> =
+            HashMap::with_capacity(flat.syntax.len());
+        for (&fsym, syn) in &flat.syntax {
+            let name = flat.engine.symbol(fsym).name();
+            let dom: Vec<KindId> = syn.domain.iter().map(|&s| fsorts.kind_of(s)).collect();
+            flat_by_profile.insert((name, dom, fsorts.kind_of(syn.range)), fsym);
+        }
+
+        let mut sym_map: HashMap<SymbolId, SymbolId> =
+            HashMap::with_capacity(home.built.syntax.len());
+        for (&hsym, syn) in &home.built.syntax {
+            let Some(dom) = syn
+                .domain
+                .iter()
+                .map(|&s| kind_map.get(&hsorts.kind_of(s)).copied())
+                .collect::<Option<Vec<KindId>>>()
+            else {
+                continue;
+            };
+            let Some(&rng) = kind_map.get(&hsorts.kind_of(syn.range)) else {
+                continue;
+            };
+            let name = home.built.engine.symbol(hsym).name();
+            if let Some(&fsym) = flat_by_profile.get(&(name, dom, rng)) {
+                sym_map.insert(hsym, fsym);
+            }
+        }
+
+        let anchors_match = home
+            .built
+            .nat_succ
+            .is_none_or(|s| sym_map.get(&s).copied() == flat.nat_succ)
+            && home
+                .built
+                .nat_zero
+                .is_none_or(|z| sym_map.get(&z).copied() == flat.nat_zero)
+            && home
+                .built
+                .true_sym
+                .is_none_or(|t| sym_map.get(&t).copied() == flat.true_sym);
+
+        let remapper = Self {
+            sort_map,
+            declared_sort_map,
+            sym_map,
+            anchors_match,
+        };
+        // Verify totality across all productions without cloning `home.grammar`.
+        for prod in &home.grammar.prods {
+            remapper.remap_action(prod.action)?;
+        }
+        Some(remapper)
+    }
+
+    #[inline]
+    fn map_sort(&self, hs: SortId) -> Option<SortId> {
+        self.sort_map.get(&hs).copied()
+    }
+
+    #[inline]
+    fn map_declared_sort(&self, hs: SortId) -> Option<SortId> {
+        self.declared_sort_map.get(&hs).copied()
+    }
+
+    #[inline]
+    fn map_sym(&self, hsym: SymbolId) -> Option<SymbolId> {
+        self.sym_map.get(&hsym).copied()
+    }
+
+    fn remap_action(&self, action: Action) -> Option<Action> {
+        Some(match action {
+            Action::MakeTerm(s) => Action::MakeTerm(self.map_sym(s)?),
+            Action::MakeVariable(s) => Action::MakeVariable(self.map_sort(s)?),
+            Action::MakeNatural(s) => Action::MakeNatural(self.map_sym(s)?),
+            Action::MakeInteger(s) => Action::MakeInteger(self.map_sym(s)?),
+            Action::MakeIter(s) => Action::MakeIter(self.map_sym(s)?),
+            Action::MakeString(s) => Action::MakeString(self.map_sym(s)?),
+            Action::MakeQid(s) => Action::MakeQid(self.map_sym(s)?),
+            Action::MakeFloat(s) => Action::MakeFloat(self.map_sym(s)?),
+            Action::MakeRational { division, minus } => Action::MakeRational {
+                division: self.map_sym(division)?,
+                minus: self.map_sym(minus)?,
+            },
+            Action::MakeSmtNumber { symbol, kind } => Action::MakeSmtNumber {
+                symbol: self.map_sym(symbol)?,
+                kind,
+            },
+            keep @ (Action::PassThru | Action::AssocList | Action::Nop) => keep,
+        })
+    }
+
+    fn materialize_grammar(&self, home: &LoadedModule) -> CompiledGrammar {
+        let mut g = home.grammar.clone();
+        for prod in &mut g.prods {
+            prod.action = self
+                .remap_action(prod.action)
+                .expect("home grammar actions verified total in HomeAstRemapper::new");
+        }
+        g
+    }
+}
+
+fn remap_term(term: &Term, remapper: &HomeAstRemapper) -> Option<Term> {
+    Some(match term {
+        Term::Var(Var { index, sort }) => Term::var(*index, remapper.map_sort(*sort)?),
+        Term::Op { symbol, args } => {
+            let sym = remapper.map_sym(*symbol)?;
+            let mut remapped = Vec::with_capacity(args.len());
+            for arg in args {
+                remapped.push(remap_term(arg, remapper)?);
+            }
+            Term::op(sym, remapped)
+        }
+        Term::Iter { symbol, count, arg } => Term::Iter {
+            symbol: remapper.map_sym(*symbol)?,
+            count: count.clone(),
+            arg: Box::new(remap_term(arg, remapper)?),
+        },
+        Term::Na { symbol, value } => Term::Na {
+            symbol: remapper.map_sym(*symbol)?,
+            value: value.clone(),
+        },
+    })
+}
+
+fn remap_condition_fragment(
+    frag: &ConditionFragment,
+    remapper: &HomeAstRemapper,
+) -> Option<ConditionFragment> {
+    Some(match frag {
+        ConditionFragment::Equality { lhs, rhs } => ConditionFragment::Equality {
+            lhs: remap_term(lhs, remapper)?,
+            rhs: remap_term(rhs, remapper)?,
+        },
+        ConditionFragment::SortTest { term, sort } => ConditionFragment::SortTest {
+            term: remap_term(term, remapper)?,
+            sort: remapper.map_declared_sort(*sort)?,
+        },
+        ConditionFragment::Matching {
+            pattern,
+            subject,
+            fresh_vars,
+        } => ConditionFragment::Matching {
+            pattern: remap_term(pattern, remapper)?,
+            subject: remap_term(subject, remapper)?,
+            fresh_vars: fresh_vars.clone(),
+        },
+        ConditionFragment::Rewrite {
+            lhs,
+            pattern,
+            fresh_vars,
+        } => ConditionFragment::Rewrite {
+            lhs: remap_term(lhs, remapper)?,
+            pattern: remap_term(pattern, remapper)?,
+            fresh_vars: fresh_vars.clone(),
+        },
+    })
+}
+
+fn var_slots_unique(var_names: &[String], mapped_sorts: &[SortId]) -> bool {
+    for a in 0..mapped_sorts.len() {
+        let base_a = variable_base_name(&var_names[a]);
+        let sort_a = mapped_sorts[a];
+        for b in (a + 1)..mapped_sorts.len() {
+            if mapped_sorts[b] == sort_a && variable_base_name(&var_names[b]) == base_a {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Remap a cached home-module statement AST onto `m` and register it identically to
+/// [`load_one_stmt`]. Returns `None` without mutating `m` if any sort/symbol cannot map or if
+/// kind-merging in `m` collapsed two distinct home variable slots into one.
+fn remap_and_register_stmt(
+    body: &OwnParsedStmtBody,
+    remapper: &HomeAstRemapper,
+    m: &mut BuiltModule,
+    i: &Interner,
+) -> Option<bool> {
+    match body {
+        OwnParsedStmtBody::Eq {
+            lhs,
+            rhs,
+            condition,
+            var_names,
+            var_sorts,
+            owise,
+            variant,
+            label,
+        } => {
+            let mapped_sorts: Vec<SortId> = var_sorts
+                .iter()
+                .map(|&s| remapper.map_sort(s))
+                .collect::<Option<_>>()?;
+            if !var_slots_unique(var_names, &mapped_sorts) {
+                return None;
+            }
+            let lhs_t = remap_term(lhs, remapper)?;
+            let rhs_t = remap_term(rhs, remapper)?;
+            let cond: Vec<ConditionFragment> = condition
+                .iter()
+                .map(|f| remap_condition_fragment(f, remapper))
+                .collect::<Option<_>>()?;
+            let nr = var_names.len() as u32;
+            let trace = EqTrace {
+                lhs: lhs_t.clone(),
+                rhs: rhs_t.clone(),
+                condition: cond.clone(),
+                var_names: var_names.clone(),
+                owise: *owise,
+                variant: *variant,
+                label: label.clone(),
+                nonexec: false,
+            };
+            let id = if *variant {
+                m.engine
+                    .add_variant_equation(lhs_t, rhs_t, nr, cond, *owise)
+            } else if *owise {
+                m.engine.add_owise_equation(lhs_t, rhs_t, nr, cond)
+            } else if cond.is_empty() {
+                m.engine.add_equation(Equation {
+                    lhs: lhs_t,
+                    rhs: rhs_t,
+                    nr_vars: nr,
+                })
+            } else {
+                m.engine.add_conditional_equation(lhs_t, rhs_t, nr, cond)
+            };
+            assert_eq!(
+                id as usize,
+                m.eq_traces.len(),
+                "equation id is the dense eq_traces index"
+            );
+            m.eq_traces.push(trace);
+            Some(true)
+        }
+        OwnParsedStmtBody::Mb {
+            lhs,
+            sort,
+            condition,
+            var_names,
+            var_sorts,
+            label,
+        } => {
+            let mapped_sorts: Vec<SortId> = var_sorts
+                .iter()
+                .map(|&s| remapper.map_sort(s))
+                .collect::<Option<_>>()?;
+            if !var_slots_unique(var_names, &mapped_sorts) {
+                return None;
+            }
+            let sort_id = remapper.map_declared_sort(*sort)?;
+            let lhs_t = remap_term(lhs, remapper)?;
+            let cond: Vec<ConditionFragment> = condition
+                .iter()
+                .map(|f| remap_condition_fragment(f, remapper))
+                .collect::<Option<_>>()?;
+            let nr = var_names.len() as u32;
+            let trace = MbTrace {
+                lhs: lhs_t.clone(),
+                sort: sort_id,
+                condition: cond.clone(),
+                var_names: var_names.clone(),
+                label: label.clone(),
+                nonexec: false,
+            };
+            let id = if cond.is_empty() {
+                m.engine.add_membership(Membership {
+                    lhs: lhs_t,
+                    sort: sort_id,
+                    nr_vars: nr,
+                })
+            } else {
+                m.engine
+                    .add_conditional_membership(lhs_t, sort_id, nr, cond)
+            };
+            assert_eq!(
+                id as usize,
+                m.mb_traces.len(),
+                "membership id is the dense mb_traces index"
+            );
+            m.mb_traces.push(trace);
+            Some(true)
+        }
+        OwnParsedStmtBody::Rule {
+            lhs,
+            rhs,
+            condition,
+            var_names,
+            var_sorts,
+            label,
+            nonexec,
+            narrowing,
+        } => {
+            let mapped_sorts: Vec<SortId> = var_sorts
+                .iter()
+                .map(|&s| remapper.map_sort(s))
+                .collect::<Option<_>>()?;
+            if !var_slots_unique(var_names, &mapped_sorts) {
+                return None;
+            }
+            let lhs_t = remap_term(lhs, remapper)?;
+            let rhs_t = remap_term(rhs, remapper)?;
+            let cond: Vec<ConditionFragment> = condition
+                .iter()
+                .map(|f| remap_condition_fragment(f, remapper))
+                .collect::<Option<_>>()?;
+            let nr = var_names.len() as u32;
+            let variable_specs = if *narrowing {
+                (0..nr)
+                    .map(|slot| {
+                        let source = &var_names[slot as usize];
+                        let base = variable_base_name(source);
+                        let code = i.get(base).map_or(slot, |symbol| symbol.index());
+                        tnk_core::unify::problem::VarSpec {
+                            sort: mapped_sorts[slot as usize],
+                            name: maude_variable_name_rank(base, code),
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            m.engine.add_smt_rule(
+                lhs_t.clone(),
+                rhs_t.clone(),
+                mapped_sorts,
+                var_names.clone(),
+                cond.clone(),
+            );
+            if *narrowing {
+                m.engine.add_narrowing_rule(
+                    lhs_t.clone(),
+                    rhs_t.clone(),
+                    variable_specs,
+                    var_names.clone(),
+                    cond.clone(),
+                    label.clone(),
+                    *nonexec,
+                );
+            }
+            if *nonexec || lhs_t.top_symbol().is_none() {
+                return Some(false);
+            }
+            let shared_label = label.as_deref().map(std::rc::Rc::<str>::from);
+            let trace = RlTrace {
+                lhs: lhs_t.clone(),
+                rhs: rhs_t.clone(),
+                condition: cond.clone(),
+                var_names: var_names.clone(),
+                label: shared_label.clone(),
+                nonexec: false,
+                narrowing: *narrowing,
+            };
+            let id = if cond.is_empty() {
+                m.engine.add_labelled_rule(lhs_t, rhs_t, nr, shared_label)
+            } else {
+                m.engine
+                    .add_labelled_conditional_rule(lhs_t, rhs_t, nr, cond, shared_label)
+            };
+            assert_eq!(
+                id as usize,
+                m.rl_traces.len(),
+                "rule id is the dense rl_traces index"
+            );
+            m.rl_traces.push(trace);
+            Some(true)
+        }
+    }
+}
+
 /// Clone `home`'s compiled grammar and remap its semantic **actions** to symbols and sorts in `flat`.
 /// Parsing still uses the home grammar's nonterminals, terminals, and precedence, while term construction
 /// targets the flattened module.
@@ -566,70 +1204,7 @@ pub(crate) fn install_identities(
 /// `None` if an action cannot resolve to a flattened symbol or sort, such as after a renamed donation;
 /// callers then retain the flattened grammar rather than attaching an incorrect action.
 pub fn remap_home_grammar(home: &LoadedModule, flat: &BuiltModule) -> Option<CompiledGrammar> {
-    let hsorts = home.built.engine.sorts();
-    let fsorts = flat.engine.sorts();
-    // home kind → flat kind, via any declared sort the two modules share by name (a plain import copies
-    // home's sorts verbatim, so every home kind has such a witness).
-    let mut kind_map: HashMap<KindId, KindId> = HashMap::new();
-    for (name, &hsort) in &home.built.sorts {
-        if let Some(&fsort) = flat.sorts.get(name) {
-            kind_map
-                .entry(hsorts.kind_of(hsort))
-                .or_insert_with(|| fsorts.kind_of(fsort));
-        }
-    }
-    // flat operator table keyed by intrinsic identity (name, domain kinds, range kind).
-    let mut flat_by_profile: HashMap<(&str, Vec<KindId>, KindId), SymbolId> = HashMap::new();
-    for (&fsym, syn) in &flat.syntax {
-        let name = flat.engine.symbol(fsym).name();
-        let dom: Vec<KindId> = syn.domain.iter().map(|&s| fsorts.kind_of(s)).collect();
-        flat_by_profile.insert((name, dom, fsorts.kind_of(syn.range)), fsym);
-    }
-    let map_sort = |hs: SortId| -> Option<SortId> {
-        // A declared sort maps by name; an error/kind sort by its kind (its name isn't in the `sorts` map).
-        let name = hsorts.name(hs);
-        if let Some(&f) = flat.sorts.get(name) {
-            return Some(f);
-        }
-        Some(fsorts.error_sort(*kind_map.get(&hsorts.kind_of(hs))?))
-    };
-    let map_sym = |hsym: SymbolId| -> Option<SymbolId> {
-        let syn = home.built.syntax.get(&hsym)?;
-        let name = home.built.engine.symbol(hsym).name();
-        let dom: Vec<KindId> = syn
-            .domain
-            .iter()
-            .map(|&s| kind_map.get(&hsorts.kind_of(s)).copied())
-            .collect::<Option<_>>()?;
-        let rng = *kind_map.get(&hsorts.kind_of(syn.range))?;
-        flat_by_profile.get(&(name, dom, rng)).copied()
-    };
-    let remap = |a: Action| -> Option<Action> {
-        Some(match a {
-            Action::MakeTerm(s) => Action::MakeTerm(map_sym(s)?),
-            Action::MakeVariable(s) => Action::MakeVariable(map_sort(s)?),
-            Action::MakeNatural(s) => Action::MakeNatural(map_sym(s)?),
-            Action::MakeInteger(s) => Action::MakeInteger(map_sym(s)?),
-            Action::MakeIter(s) => Action::MakeIter(map_sym(s)?),
-            Action::MakeString(s) => Action::MakeString(map_sym(s)?),
-            Action::MakeQid(s) => Action::MakeQid(map_sym(s)?),
-            Action::MakeFloat(s) => Action::MakeFloat(map_sym(s)?),
-            Action::MakeRational { division, minus } => Action::MakeRational {
-                division: map_sym(division)?,
-                minus: map_sym(minus)?,
-            },
-            Action::MakeSmtNumber { symbol, kind } => Action::MakeSmtNumber {
-                symbol: map_sym(symbol)?,
-                kind,
-            },
-            keep @ (Action::PassThru | Action::AssocList | Action::Nop) => keep,
-        })
-    };
-    let mut g = home.grammar.clone();
-    for prod in &mut g.prods {
-        prod.action = remap(prod.action)?;
-    }
-    Some(g)
+    HomeAstRemapper::new(home, flat).map(|remapper| remapper.materialize_grammar(home))
 }
 
 /// Surface-parse `src`, then build every module (signature + grammar + statements). This loader builds
@@ -719,14 +1294,20 @@ fn dropped_statement_warning(module: &str, statement: &Statement, error: &str) -
     )
 }
 
+struct LoadedStatements {
+    trace_refs: Vec<Option<StatementTraceRef>>,
+    diagnostics: Vec<Diagnostic>,
+    own_parsed: Vec<Option<OwnParsedStmt>>,
+}
+
 fn load_statements_before_host_bindings(
     pm: &PreModule,
     m: &mut BuiltModule,
     g: &CompiledGrammar,
     i: &Interner,
-) -> Result<Vec<Diagnostic>, String> {
-    load_statements_homed_before_host_bindings(pm, m, g, &[], &|_| None, i)
-        .map(|(_, diagnostics)| diagnostics)
+) -> Result<(Vec<Diagnostic>, Vec<Option<OwnParsedStmt>>), String> {
+    let loaded = load_statements_homed_before_host_bindings(pm, m, g, &[], &|_| None, i)?;
+    Ok((loaded.diagnostics, loaded.own_parsed))
 }
 
 fn bind_pending_host_bindings(m: &mut BuiltModule) -> Result<(), String> {
@@ -760,9 +1341,30 @@ pub fn load_statements_homed<'m>(
     home_mod: &dyn Fn(&str) -> Option<&'m LoadedModule>,
     i: &Interner,
 ) -> Result<(Vec<Option<StatementTraceRef>>, Vec<Diagnostic>), String> {
+    let loaded = load_statements_homed_with_own_ast(pm, m, g, homes, home_mod, i)?;
+    Ok((loaded.trace_refs, loaded.diagnostics))
+}
+
+fn load_statements_homed_with_own_ast<'m>(
+    pm: &PreModule,
+    m: &mut BuiltModule,
+    g: &CompiledGrammar,
+    homes: &[Option<String>],
+    home_mod: &dyn Fn(&str) -> Option<&'m LoadedModule>,
+    i: &Interner,
+) -> Result<LoadedStatements, String> {
     let result = load_statements_homed_before_host_bindings(pm, m, g, homes, home_mod, i)?;
     bind_pending_host_bindings(m)?;
     Ok(result)
+}
+
+enum HomeCacheEntry<'m> {
+    Unavailable,
+    Available {
+        home_lm: &'m LoadedModule,
+        remapper: HomeAstRemapper,
+        grammar: Option<CompiledGrammar>,
+    },
 }
 
 fn load_statements_homed_before_host_bindings<'m>(
@@ -772,7 +1374,7 @@ fn load_statements_homed_before_host_bindings<'m>(
     homes: &[Option<String>],
     home_mod: &dyn Fn(&str) -> Option<&'m LoadedModule>,
     i: &Interner,
-) -> Result<(Vec<Option<StatementTraceRef>>, Vec<Diagnostic>), String> {
+) -> Result<LoadedStatements, String> {
     // Resolve object-pattern completion context once: its CONFIGURATION object constructor, AttributeSet
     // operator, and class sorts. It applies to the statements selected by
     // `PreModule::completes_object_patterns`: all of a flattened object module's statements, and an
@@ -781,17 +1383,37 @@ fn load_statements_homed_before_host_bindings<'m>(
         .then(|| m.engine.oo_info())
         .flatten();
     let no_oo = None;
-    // Cache home-module grammars remapped onto this flattened module's symbols. Imported statements use
-    // these first; `None` means the home is unavailable or cannot be remapped, so the flat grammar is used.
-    let mut home_grammars: HashMap<String, Option<CompiledGrammar>> = HashMap::new();
+    let m_has_oo = m.engine.oo_info().is_some();
+    // Cache per-home AST remappers (and lazily materialized remapped grammars) onto this flattened
+    // module's symbols. `Unavailable` means the home is absent or cannot be totally remapped, so the
+    // flat grammar is used.
+    let mut home_cache: HashMap<&str, HomeCacheEntry<'m>> = HashMap::new();
+    // Per-home statement cursor aligned 1-to-1 with `home_lm.own_parsed_statements`, including
+    // skipped `[nonexec]` equations/memberships.
+    let mut home_stmt_cursor: HashMap<&str, usize> = HashMap::new();
     let mut trace_refs = Vec::with_capacity(pm.statements.len());
     let mut diagnostics = pm.diagnostics.clone();
+    let mut own_parsed_statements = Vec::new();
 
     for (idx, stmt) in pm.statements.iter().enumerate() {
+        let home_name = homes.get(idx).and_then(|h| h.as_deref());
+        let is_own = homes.is_empty() || home_name == Some(m.name.as_str());
+        let home_cursor = match home_name {
+            Some(home) if home != m.name => {
+                let entry = home_stmt_cursor.entry(home).or_insert(0);
+                let pos = *entry;
+                *entry += 1;
+                Some((home, pos))
+            }
+            _ => None,
+        };
         // Ordinary nonexec equations/memberships are proof obligations. Rules still pass through:
         // `[nonexec narrowing]` feeds symbolic narrowing, and an SMT-capable module retains every rule
         // in its dedicated root-rewrite table without making it ordinarily executable.
         if stmt_is_nonexec(stmt) && !matches!(stmt, Statement::Rule { .. }) {
+            if is_own {
+                own_parsed_statements.push(None);
+            }
             trace_refs.push(None);
             continue;
         }
@@ -800,24 +1422,46 @@ fn load_statements_homed_before_host_bindings<'m>(
             Statement::Eq { .. } => StatementTraceRef::Equation(m.eq_traces.len()),
             Statement::Rule { .. } => StatementTraceRef::Rule(m.rl_traces.len()),
         };
-        let stmt_oo = if pm.completes_object_patterns(idx) {
-            &oo
-        } else {
-            &no_oo
-        };
+        let completes_oo = pm.completes_object_patterns(idx);
+        let stmt_oo = if completes_oo { &oo } else { &no_oo };
         // Imported statements belong to their defining grammar. Trying the flattened grammar first is
         // unsafe even when it parses: importer declarations can shadow a home variable name and change
         // its sort without producing an error.
-        if let Some(home) = homes.get(idx).and_then(|h| h.as_deref())
-            && home != m.name
-        {
-            if !home_grammars.contains_key(home) {
-                let remapped = home_mod(home).and_then(|lm| remap_home_grammar(lm, m));
-                home_grammars.insert(home.to_string(), remapped);
-            }
-            if let Some(hg) = home_grammars.get(home).and_then(Option::as_ref) {
-                match load_one_stmt(stmt, m, hg, true, false, stmt_oo, i) {
-                    Ok(registered) => {
+        if let Some((home, pos)) = home_cursor {
+            let entry = home_cache.entry(home).or_insert_with(|| {
+                home_mod(home)
+                    .and_then(|lm| HomeAstRemapper::new(lm, m).map(|remapper| (lm, remapper)))
+                    .map_or(HomeCacheEntry::Unavailable, |(home_lm, remapper)| {
+                        HomeCacheEntry::Available {
+                            home_lm,
+                            remapper,
+                            grammar: None,
+                        }
+                    })
+            });
+            if let HomeCacheEntry::Available {
+                home_lm,
+                remapper,
+                grammar,
+            } = entry
+            {
+                if !completes_oo
+                    && !m_has_oo
+                    && home_lm.built.engine.oo_info().is_none()
+                    && remapper.anchors_match
+                    && let Some(cached) = home_lm
+                        .own_parsed_statements
+                        .get(pos)
+                        .and_then(Option::as_ref)
+                    && cached.sig.matches_statement(stmt)
+                    && let Some(registered) = remap_and_register_stmt(&cached.body, remapper, m, i)
+                {
+                    trace_refs.push(registered.then_some(trace_ref));
+                    continue;
+                }
+                let hg = grammar.get_or_insert_with(|| remapper.materialize_grammar(home_lm));
+                match load_one_stmt(stmt, m, hg, true, false, stmt_oo, i, false) {
+                    Ok((registered, _)) => {
                         trace_refs.push(registered.then_some(trace_ref));
                         continue;
                     }
@@ -833,22 +1477,23 @@ fn load_statements_homed_before_host_bindings<'m>(
                 }
             }
         }
-        let own_statement = homes
-            .get(idx)
-            .and_then(|home| home.as_deref())
-            .is_some_and(|home| home == m.name);
+        let own_statement = home_name.is_some_and(|home| home == m.name);
+        let capture_own = is_own && !completes_oo && !m_has_oo;
         // Home parsing was not applicable or failed. A statement whose flattened parse/build fails is
         // dropped with an owned diagnostic; nothing is registered before the last fallible check.
-        match load_one_stmt(stmt, m, g, false, own_statement, stmt_oo, i) {
-            Ok(registered) => {
+        match load_one_stmt(stmt, m, g, false, own_statement, stmt_oo, i, capture_own) {
+            Ok((registered, parsed)) => {
+                if is_own {
+                    own_parsed_statements.push(parsed);
+                }
                 trace_refs.push(registered.then_some(trace_ref));
             }
             Err(error) => {
+                if is_own {
+                    own_parsed_statements.push(None);
+                }
                 trace_refs.push(None);
-                let home = homes
-                    .get(idx)
-                    .and_then(|home| home.as_deref())
-                    .unwrap_or(&pm.name);
+                let home = home_name.unwrap_or(&pm.name);
                 diagnostics.push(dropped_statement_warning(home, stmt, error.message()));
             }
         }
@@ -872,7 +1517,11 @@ fn load_statements_homed_before_host_bindings<'m>(
             diagnostic.line.unwrap_or(u32::MAX),
         )
     });
-    Ok((trace_refs, diagnostics))
+    Ok(LoadedStatements {
+        trace_refs,
+        diagnostics,
+        own_parsed: own_parsed_statements,
+    })
 }
 
 /// Normalize a symbolic statement term through the kernel's theory canonicalizer, then recover its
@@ -1158,6 +1807,7 @@ impl StatementLoadError {
 /// overloaded constant such as `none`. The home grammar numbers kinds as the home module does, so the home
 /// path takes that kind from the left side's own home parse rather than from the flattened `m`. Registers
 /// nothing before the last fallible parse, so a returned `Err` leaves `m` unchanged (safe to retry).
+#[allow(clippy::too_many_arguments)]
 fn load_one_stmt(
     stmt: &Statement,
     m: &mut BuiltModule,
@@ -1166,7 +1816,8 @@ fn load_one_stmt(
     record_oo_diagnostic: bool,
     oo: &Option<tnk_core::engine::OoInfo>,
     i: &Interner,
-) -> Result<bool, StatementLoadError> {
+    capture_own: bool,
+) -> Result<(bool, Option<OwnParsedStmt>), StatementLoadError> {
     // Parse + build the rhs kind-homogeneous with the lhs. `lhs_home_kind` is the kind of the lhs parse in
     // `g`; it is only meaningful (and only used) on the home path. A bare-variable lhs leaves the rhs
     // unconstrained on both paths.
@@ -1197,9 +1848,9 @@ fn load_one_stmt(
             let mut vars = VarIndex::new();
             let (mut lhs_t, lhs_home_kind) = parse_build_with_kind(lhs, g, m, i, &mut vars)?;
             let mut bound: BTreeSet<u32> = (0..vars.count()).collect();
-            let mut condition = match cond {
-                Some(c) => parse_condition(c, g, m, i, &mut vars, &mut bound)?,
-                None => Vec::new(),
+            let (mut condition, used_connective_fallback) = match cond {
+                Some(c) => parse_condition_tracked(c, g, m, i, &mut vars, &mut bound)?,
+                None => (Vec::new(), false),
             };
             let mut rhs_t = build_rhs(rhs, &lhs_t, lhs_home_kind, m, &mut vars)?;
             let oo_source = (record_oo_diagnostic && oo.is_some()).then(|| {
@@ -1242,11 +1893,26 @@ fn load_one_stmt(
                     "equation left-hand side is a variable",
                 ));
             }
+            let var_names: Vec<String> = (0..nr).map(|k| vars.name(k).to_string()).collect();
+            let parsed = (capture_own && !used_connective_fallback && !oo_completed && oo.is_none())
+                .then(|| OwnParsedStmt {
+                    sig: StmtTokenSig::from_statement(stmt),
+                    body: OwnParsedStmtBody::Eq {
+                        lhs: lhs_t.clone(),
+                        rhs: rhs_t.clone(),
+                        condition: condition.clone(),
+                        var_names: var_names.clone(),
+                        var_sorts: (0..nr).map(|k| vars.sort(k)).collect(),
+                        owise: *owise,
+                        variant: *variant,
+                        label: label.clone(),
+                    },
+                });
             let trace = EqTrace {
                 lhs: lhs_t.clone(),
                 rhs: rhs_t.clone(),
                 condition: condition.clone(),
-                var_names: (0..nr).map(|k| vars.name(k).to_string()).collect(),
+                var_names,
                 owise: *owise,
                 variant: *variant,
                 label: label.clone(),
@@ -1273,7 +1939,7 @@ fn load_one_stmt(
                 "equation id is the dense eq_traces index"
             );
             m.eq_traces.push(trace);
-            Ok(true)
+            Ok((true, parsed))
         }
         Statement::Mb {
             lhs,
@@ -1286,9 +1952,9 @@ fn load_one_stmt(
             let mut lhs_t = parse_build(lhs, g, m, i, &mut vars)?;
             let mut bound: BTreeSet<u32> = (0..vars.count()).collect();
             let sort_id = resolve_sort(sort, m, i)?;
-            let mut condition = match cond {
-                Some(c) => parse_condition(c, g, m, i, &mut vars, &mut bound)?,
-                None => Vec::new(),
+            let (mut condition, used_connective_fallback) = match cond {
+                Some(c) => parse_condition_tracked(c, g, m, i, &mut vars, &mut bound)?,
+                None => (Vec::new(), false),
             };
             let oo_source = (record_oo_diagnostic && oo.is_some()).then(|| {
                 let source_count = vars.count();
@@ -1327,11 +1993,24 @@ fn load_one_stmt(
                     "membership left-hand side is a variable",
                 ));
             }
+            let var_names: Vec<String> = (0..nr).map(|k| vars.name(k).to_string()).collect();
+            let parsed = (capture_own && !used_connective_fallback && !oo_completed && oo.is_none())
+                .then(|| OwnParsedStmt {
+                    sig: StmtTokenSig::from_statement(stmt),
+                    body: OwnParsedStmtBody::Mb {
+                        lhs: lhs_t.clone(),
+                        sort: sort_id,
+                        condition: condition.clone(),
+                        var_names: var_names.clone(),
+                        var_sorts: (0..nr).map(|k| vars.sort(k)).collect(),
+                        label: label.clone(),
+                    },
+                });
             let trace = MbTrace {
                 lhs: lhs_t.clone(),
                 sort: sort_id,
                 condition: condition.clone(),
-                var_names: (0..nr).map(|k| vars.name(k).to_string()).collect(),
+                var_names,
                 label: label.clone(),
                 nonexec: false, // engine-registered ⇒ executable
             };
@@ -1351,7 +2030,7 @@ fn load_one_stmt(
                 "membership id is the dense mb_traces index"
             );
             m.mb_traces.push(trace);
-            Ok(true)
+            Ok((true, parsed))
         }
         Statement::Rule {
             label,
@@ -1366,9 +2045,9 @@ fn load_one_stmt(
             let mut vars = VarIndex::new();
             let (mut lhs_t, lhs_home_kind) = parse_build_with_kind(lhs, g, m, i, &mut vars)?;
             let mut bound: BTreeSet<u32> = (0..vars.count()).collect();
-            let mut condition = match cond {
-                Some(c) => parse_condition(c, g, m, i, &mut vars, &mut bound)?,
-                None => Vec::new(),
+            let (mut condition, used_connective_fallback) = match cond {
+                Some(c) => parse_condition_tracked(c, g, m, i, &mut vars, &mut bound)?,
+                None => (Vec::new(), false),
             };
             let mut rhs_t = build_rhs(rhs, &lhs_t, lhs_home_kind, m, &mut vars)?;
             let oo_source = (record_oo_diagnostic && oo.is_some()).then(|| {
@@ -1398,6 +2077,7 @@ fn load_one_stmt(
             let nr = vars.count();
             let variable_names: Vec<String> =
                 (0..nr).map(|slot| vars.name(slot).to_string()).collect();
+            let variable_sorts: Vec<SortId> = (0..nr).map(|slot| vars.sort(slot)).collect();
             let variable_specs = if *narrowing {
                 (0..nr)
                     .map(|slot| {
@@ -1429,10 +2109,24 @@ fn load_one_stmt(
                     "rule left-hand side is a variable",
                 ));
             }
+            let parsed = (capture_own && !used_connective_fallback && !oo_completed && oo.is_none())
+                .then(|| OwnParsedStmt {
+                    sig: StmtTokenSig::from_statement(stmt),
+                    body: OwnParsedStmtBody::Rule {
+                        lhs: lhs_t.clone(),
+                        rhs: rhs_t.clone(),
+                        condition: condition.clone(),
+                        var_names: variable_names.clone(),
+                        var_sorts: variable_sorts.clone(),
+                        label: label.clone(),
+                        nonexec: *nonexec,
+                        narrowing: *narrowing,
+                    },
+                });
             m.engine.add_smt_rule(
                 lhs_t.clone(),
                 rhs_t.clone(),
-                (0..nr).map(|slot| vars.sort(slot)).collect(),
+                variable_sorts,
                 variable_names.clone(),
                 condition.clone(),
             );
@@ -1449,7 +2143,7 @@ fn load_one_stmt(
             }
             // A nonexec or bare-lhs narrowing rule exists only in the symbolic descriptor table.
             if *nonexec || lhs_t.top_symbol().is_none() {
-                return Ok(false);
+                return Ok((false, parsed));
             }
             let (trace_lhs, trace_rhs) = (lhs_t.clone(), rhs_t.clone());
             let shared_label = label.as_deref().map(std::rc::Rc::<str>::from);
@@ -1474,7 +2168,7 @@ fn load_one_stmt(
                 "rule id is the dense rl_traces index"
             );
             m.rl_traces.push(trace);
-            Ok(true)
+            Ok((true, parsed))
         }
     }
 }
@@ -1795,11 +2489,25 @@ pub(crate) fn parse_condition(
     vars: &mut VarIndex,
     bound: &mut BTreeSet<u32>,
 ) -> Result<Vec<ConditionFragment>, String> {
+    parse_condition_tracked(bubble, g, m, i, vars, bound).map(|(frags, _)| frags)
+}
+
+fn parse_condition_tracked(
+    bubble: &[Token],
+    g: &CompiledGrammar,
+    m: &BuiltModule,
+    i: &Interner,
+    vars: &mut VarIndex,
+    bound: &mut BTreeSet<u32>,
+) -> Result<(Vec<ConditionFragment>, bool), String> {
     let mut frags = Vec::new();
+    let mut used_fallback = false;
     for ftoks in split_on_text(bubble, "/\\", i) {
-        frags.push(parse_condition_fragment(ftoks, g, m, i, vars, bound)?);
+        let (frag, fallback) = parse_condition_fragment_tracked(ftoks, g, m, i, vars, bound)?;
+        used_fallback |= fallback;
+        frags.push(frag);
     }
-    Ok(frags)
+    Ok((frags, used_fallback))
 }
 
 /// Read one condition fragment. Its connective is a paren-depth-0 `:=`, `=>`, `=`, or `:` token, but an
@@ -1814,15 +2522,16 @@ pub(crate) fn parse_condition(
 ///   build: with none, the first split's error stands, and several make the fragment ambiguous.
 ///
 /// A parse that exceeds the effort limit decides nothing (`TNK-PARSE-003`), so its error ends the
-/// search. On success, `vars` and `bound` record only the chosen reading's variables.
-fn parse_condition_fragment(
+/// search. On success, `vars` and `bound` record only the chosen reading's variables, and the returned
+/// boolean is `true` only when the multi-candidate fallback loop ran.
+fn parse_condition_fragment_tracked(
     ftoks: &[Token],
     g: &CompiledGrammar,
     m: &BuiltModule,
     i: &Interner,
     vars: &mut VarIndex,
     bound: &mut BTreeSet<u32>,
-) -> Result<ConditionFragment, String> {
+) -> Result<(ConditionFragment, bool), String> {
     let candidates = connective_candidates(ftoks, i);
     let Some((&(left, conn, right), later)) = candidates.split_first() else {
         // A bare boolean fragment `b` abbreviates `b = true`. BOOL supplies the required true anchor.
@@ -1830,14 +2539,17 @@ fn parse_condition_fragment(
         let true_sym = m
             .true_sym
             .ok_or("bare boolean condition, but no `true` is in scope (import BOOL)")?;
-        return Ok(ConditionFragment::Equality {
-            lhs,
-            rhs: Term::constant(true_sym),
-        });
+        return Ok((
+            ConditionFragment::Equality {
+                lhs,
+                rhs: Term::constant(true_sym),
+            },
+            false,
+        ));
     };
     let (vars_before, bound_before) = (vars.clone(), bound.clone());
     let first_error = match build_condition_fragment(left, conn, right, g, m, i, vars, bound) {
-        Ok(fragment) => return Ok(fragment),
+        Ok(fragment) => return Ok((fragment, false)),
         Err(error) if is_parse_effort_error(&error) => return Err(error),
         Err(error) => error,
     };
@@ -1886,7 +2598,7 @@ fn parse_condition_fragment(
                 readings.pop().expect("one condition fragment reading");
             *vars = fragment_vars;
             *bound = fragment_bound;
-            Ok(fragment)
+            Ok((fragment, true))
         }
         _ => Err(format!(
             "ambiguous condition fragment: `{}`",
@@ -5695,6 +6407,39 @@ endfm
                  unify f(X:S, a) =? f(a, a) .",
             ),
             UnifyReadiness::UnsupportedTheory
+        );
+    }
+
+    #[test]
+    fn own_parsed_statements_cache_aligns_and_guards_fallbacks() {
+        let loaded = load_source(
+            "mod CACHE-CHECK is
+               sorts S T .
+               ops a b : -> S [ctor] .
+               op ok : -> T [ctor] .
+               op <_:_> : S S -> T [ctor] .
+               op f : S -> S .
+               vars X Y : S .
+               eq f(a) = b [nonexec] .
+               eq f(a) = b .
+               eq f(X) = Y .
+               ceq f(X) = b if < X : a > = ok .
+               rl [r] : f(X) => b [narrowing] .
+             endm",
+        )
+        .expect("load CACHE-CHECK");
+        let lm = &loaded.modules[0];
+        assert_eq!(lm.own_parsed_statements.len(), 5);
+        assert!(lm.own_parsed_statements[0].is_none(), "nonexec eq is None");
+        assert!(lm.own_parsed_statements[1].is_some(), "normal eq is cached");
+        assert!(lm.own_parsed_statements[2].is_none(), "invalid eq is None");
+        assert!(
+            lm.own_parsed_statements[3].is_none(),
+            "connective-fallback ceq is None"
+        );
+        assert!(
+            lm.own_parsed_statements[4].is_some(),
+            "narrowing rule is cached pre-normalized"
         );
     }
 }

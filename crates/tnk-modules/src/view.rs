@@ -41,6 +41,11 @@ impl ViewDb {
     pub fn contains(&self, name: &str) -> bool {
         self.views.contains_key(name)
     }
+
+    /// Iterate over every `(name, ViewDecl)` stored in the database.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ViewDecl)> {
+        self.views.iter().map(|(k, v)| (k.as_str(), v))
+    }
 }
 
 /// Extract the named base of a plain or instantiated view endpoint. Sum and renaming endpoints are not

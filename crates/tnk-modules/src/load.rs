@@ -9,7 +9,7 @@ use tnk_frontend::lex::{Interner, tokenize};
 use tnk_frontend::load::{
     LoadedModule, build_loaded_module_homed_with_host_catalogs,
 };
-use tnk_frontend::surface::ast::{Command, ModuleExpr, PreModule, Source, ViewDecl};
+use tnk_frontend::surface::ast::{Command, ModuleExpr, PreModule, Source, TopItem, ViewDecl};
 use tnk_frontend::surface::parser::Parser;
 
 use crate::db::ModuleDb;
@@ -78,14 +78,28 @@ pub fn flatten_and_build_with_host_catalogs<'m>(
     )
 }
 
-/// A loaded program: the shared interner, one flattened [`LoadedModule`] per parsed module or theory
-/// declaration in source order, a name-to-index map, validated views, and commands tagged with the module
-/// index they run against.
+/// A loaded program: the shared interner, parsed module database, one flattened [`LoadedModule`] per
+/// parsed module or theory declaration in source order, a name-to-index map, validated views, and
+/// commands tagged with the module index they run against.
 pub struct Program {
     pub interner: Interner,
+    pub db: ModuleDb,
     pub modules: Vec<LoadedModule>,
     pub module_index: HashMap<String, usize>,
     pub views: ViewDb,
+    pub commands: Vec<(usize, Command)>,
+}
+
+/// Compiled result of extending an immutable base [`Program`] with overlay source text.
+/// `interner` is a strict superset of the base program's [`Interner`] (all base `Sym` IDs retain
+/// their exact indices), so `LoadedModule`s from both the base `Program` and this extension can
+/// be used together with `interner`.
+pub struct ProgramExtension {
+    pub interner: Interner,
+    pub db: ModuleDb,
+    pub views: ViewDb,
+    pub modules: Vec<LoadedModule>,
+    pub module_index: HashMap<String, usize>,
     pub commands: Vec<(usize, Command)>,
 }
 
@@ -259,11 +273,602 @@ pub fn load_program_with_host_catalogs(
     }
     Ok(Program {
         interner,
+        db,
         modules,
         module_index,
         views,
         commands,
     })
+}
+
+struct ParsedExtensionSource {
+    modules: Vec<PreModule>,
+    views: Vec<ViewDecl>,
+    commands: Vec<(String, Command)>,
+}
+
+/// Parse an extension source fragment into its modules, views, and commands tagged with the
+/// active module name at each command's position.
+fn parse_extension_source(
+    src: &str,
+    default_module: Option<&str>,
+    interner: &mut Interner,
+) -> Result<ParsedExtensionSource, String> {
+    let toks = tokenize(src, interner);
+    let mut parser = Parser::new(&toks, interner);
+    let mut modules = Vec::new();
+    let mut views = Vec::new();
+    let mut commands = Vec::new();
+    let mut current_module = default_module.map(str::to_string);
+    while let Some(item) = parser.parse_top_item()? {
+        match item {
+            TopItem::Module(m) => {
+                current_module = Some(m.name.clone());
+                modules.push(m);
+            }
+            TopItem::View(v) => views.push(v),
+            TopItem::Command(c) => {
+                let target = current_module
+                    .clone()
+                    .ok_or_else(|| "command before any module".to_string())?;
+                commands.push((target, c));
+            }
+        }
+    }
+    Ok(ParsedExtensionSource {
+        modules,
+        views,
+        commands,
+    })
+}
+
+/// Compute every existing module name in `base_modules` that is in `seeds` or transitively depends
+/// on any module/view in `seeds` through `db` and `views`.
+fn compute_invalidated_modules(
+    seeds: &HashSet<DepRef>,
+    db: &ModuleDb,
+    views: &ViewDb,
+    base_modules: &HashMap<String, usize>,
+) -> HashSet<String> {
+    if seeds.is_empty() {
+        return HashSet::new();
+    }
+    let mut reverse: HashMap<DepRef, Vec<DepRef>> = HashMap::new();
+    for (name, pm) in db.iter() {
+        let dependent = DepRef::Module(name.to_string());
+        for dep in module_dep_refs(pm) {
+            reverse.entry(dep).or_default().push(dependent.clone());
+        }
+    }
+    for (name, v) in views.iter() {
+        let dependent = DepRef::View(name.to_string());
+        for dep in view_dep_refs(v) {
+            reverse.entry(dep).or_default().push(dependent.clone());
+        }
+    }
+    let mut reachable: HashSet<DepRef> = seeds.clone();
+    let mut frontier: Vec<DepRef> = seeds.iter().cloned().collect();
+    while let Some(cur) = frontier.pop() {
+        if let Some(dependents) = reverse.get(&cur) {
+            for dep in dependents {
+                if reachable.insert(dep.clone()) {
+                    frontier.push(dep.clone());
+                }
+            }
+        }
+    }
+    reachable
+        .into_iter()
+        .filter_map(|dep| match dep {
+            DepRef::Module(name) if base_modules.contains_key(&name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Compute the transitive set of module names referenced by `target` through module imports,
+/// parameter theories, and views.
+fn compute_target_module_closure(
+    target: &str,
+    db: &ModuleDb,
+    views: &ViewDb,
+) -> HashSet<String> {
+    let mut visited: HashSet<DepRef> = HashSet::new();
+    let mut modules: HashSet<String> = HashSet::new();
+    let start = DepRef::Module(target.to_string());
+    visited.insert(start.clone());
+    let mut frontier = vec![start];
+    while let Some(cur) = frontier.pop() {
+        match cur {
+            DepRef::Module(name) => {
+                if let Some(pm) = db.get(&name) {
+                    for dep in module_dep_refs(pm) {
+                        if visited.insert(dep.clone()) {
+                            frontier.push(dep);
+                        }
+                    }
+                }
+                modules.insert(name);
+            }
+            DepRef::View(name) => {
+                if let Some(v) = views.get(&name) {
+                    for dep in view_dep_refs(v) {
+                        if visited.insert(dep.clone()) {
+                            frontier.push(dep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    modules
+}
+
+/// Collect the module names directly referenced by `pm` (both directly and transitively through
+/// views referenced in `pm`'s imports).
+fn direct_module_deps(pm: &PreModule, views: &ViewDb) -> HashSet<String> {
+    let mut mods = HashSet::new();
+    let mut seen_views = HashSet::new();
+    let mut frontier: Vec<DepRef> = module_dep_refs(pm).into_iter().collect();
+    while let Some(dep) = frontier.pop() {
+        match dep {
+            DepRef::Module(name) => {
+                mods.insert(name);
+            }
+            DepRef::View(vname) => {
+                if seen_views.insert(vname.clone())
+                    && let Some(v) = views.get(&vname)
+                {
+                    frontier.extend(view_dep_refs(v));
+                }
+            }
+        }
+    }
+    mods.remove(&pm.name);
+    mods
+}
+
+/// Order `candidates` so dependencies precede dependents, preserving the input order of
+/// `candidates` as a deterministic tie-breaker and safely breaking any import cycles.
+fn topological_module_order(
+    candidates: &[String],
+    db: &ModuleDb,
+    views: &ViewDb,
+) -> Vec<String> {
+    struct TopoState<'a> {
+        rank: HashMap<&'a str, usize>,
+        candidates: &'a [String],
+        db: &'a ModuleDb,
+        views: &'a ViewDb,
+        visiting: HashSet<&'a str>,
+        visited: HashSet<&'a str>,
+        order: Vec<String>,
+    }
+
+    impl<'a> TopoState<'a> {
+        fn visit(&mut self, name: &'a str) {
+            if self.visited.contains(name) || !self.visiting.insert(name) {
+                return;
+            }
+            if let Some(pm) = self.db.get(name) {
+                let mut deps: Vec<usize> = direct_module_deps(pm, self.views)
+                    .into_iter()
+                    .filter_map(|dep| self.rank.get(dep.as_str()).copied())
+                    .collect();
+                deps.sort_unstable();
+                for dep_idx in deps {
+                    self.visit(self.candidates[dep_idx].as_str());
+                }
+            }
+            self.visiting.remove(name);
+            self.visited.insert(name);
+            self.order.push(name.to_string());
+        }
+    }
+
+    let rank: HashMap<&str, usize> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.as_str(), idx))
+        .collect();
+    let mut state = TopoState {
+        rank,
+        candidates,
+        db,
+        views,
+        visiting: HashSet::new(),
+        visited: HashSet::new(),
+        order: Vec::with_capacity(candidates.len()),
+    };
+    for name in candidates {
+        state.visit(name.as_str());
+    }
+    state.order
+}
+
+impl Program {
+    /// Incrementally parse and compile additional modules, views, and commands onto this program.
+    ///
+    /// Existing unaffected modules are reused without rebuilding; if `src` redefines an existing
+    /// module or view, its transitive dependents are invalidated and rebuilt in dependency order.
+    /// On any parse, view-validation, or build error, `self` is left unchanged.
+    ///
+    /// Returns the indices in [`Self::modules`] of the modules declared in `src`, in source order.
+    pub fn extend(&mut self, src: &str) -> Result<Vec<usize>, String> {
+        self.extend_with_host_functions(src, &HostFunctionCatalog::default())
+    }
+
+    /// Incrementally extend this program against the supplied strict-reducer capability catalog.
+    pub fn extend_with_host_functions(
+        &mut self,
+        src: &str,
+        host_functions: &HostFunctionCatalog,
+    ) -> Result<Vec<usize>, String> {
+        self.extend_with_host_catalogs(src, host_functions, &HostEffectCatalog::default())
+    }
+
+    /// Incrementally extend this program against both strict-reducer and host-effect catalogs.
+    pub fn extend_with_host_catalogs(
+        &mut self,
+        src: &str,
+        host_functions: &HostFunctionCatalog,
+        host_effects: &HostEffectCatalog,
+    ) -> Result<Vec<usize>, String> {
+        let mut interner = self.interner.clone();
+        let mut db = self.db.clone();
+        let mut views = self.views.clone();
+
+        let default_module = self.modules.last().map(|lm| lm.built.name.as_str());
+        let ParsedExtensionSource {
+            modules: pre,
+            views: pre_views,
+            commands: parsed_commands,
+        } = parse_extension_source(src, default_module, &mut interner)?;
+
+        let mut redefined_seeds: HashSet<DepRef> = HashSet::new();
+        let mut src_names: Vec<String> = Vec::with_capacity(pre.len());
+        let mut src_name_set: HashSet<String> = HashSet::with_capacity(pre.len());
+        let mut unique_src_names: Vec<String> = Vec::with_capacity(pre.len());
+        for pm in pre {
+            if self.db.get(&pm.name).is_some() || self.module_index.contains_key(&pm.name) {
+                redefined_seeds.insert(DepRef::Module(pm.name.clone()));
+            }
+            src_names.push(pm.name.clone());
+            if src_name_set.insert(pm.name.clone()) {
+                unique_src_names.push(pm.name.clone());
+            }
+            db.insert(pm);
+        }
+
+        for v in pre_views {
+            if self.views.contains(&v.name) {
+                redefined_seeds.insert(DepRef::View(v.name.clone()));
+            }
+            validate_view_with_host_catalogs(
+                &v,
+                &db,
+                &views,
+                &mut interner,
+                host_functions,
+                host_effects,
+            )?;
+            views.insert(v);
+        }
+
+        let invalidated =
+            compute_invalidated_modules(&redefined_seeds, &db, &views, &self.module_index);
+
+        // Candidates: existing invalidated modules in their existing index order, followed by new
+        // (and redefined) modules in source order.
+        let mut candidates: Vec<String> = Vec::new();
+        let mut seen_candidate: HashSet<String> = HashSet::new();
+        if !invalidated.is_empty() {
+            let mut inv_existing: Vec<(usize, String)> = invalidated
+                .iter()
+                .filter(|name| !src_name_set.contains(*name))
+                .filter_map(|name| {
+                    self.module_index
+                        .get(name)
+                        .map(|&idx| (idx, name.clone()))
+                })
+                .collect();
+            inv_existing.sort_unstable_by_key(|(idx, _)| *idx);
+            for (_, name) in inv_existing {
+                if seen_candidate.insert(name.clone()) {
+                    candidates.push(name);
+                }
+            }
+        }
+        for name in &unique_src_names {
+            if seen_candidate.insert(name.clone()) {
+                candidates.push(name.clone());
+            }
+        }
+
+        let build_order = topological_module_order(&candidates, &db, &views);
+        let mut built_new: Vec<LoadedModule> = Vec::with_capacity(build_order.len());
+        let mut built_new_index: HashMap<String, usize> = HashMap::with_capacity(build_order.len());
+        for name in &build_order {
+            let imports = db
+                .get(name)
+                .map(|pm| pm.imports.clone())
+                .unwrap_or_default();
+            crate::prelude::ensure_builtins(&imports, &mut db, &mut interner);
+            let lm = {
+                let fresh = &built_new;
+                let fresh_ix = &built_new_index;
+                let existing = &self.modules;
+                let existing_ix = &self.module_index;
+                let home_mod = |n: &str| {
+                    if let Some(&ix) = fresh_ix.get(n) {
+                        return Some(&fresh[ix]);
+                    }
+                    if !invalidated.contains(n) && !src_name_set.contains(n) {
+                        return existing_ix.get(n).map(|&ix| &existing[ix]);
+                    }
+                    None
+                };
+                flatten_and_build_with_host_catalogs(
+                    name,
+                    &db,
+                    &views,
+                    &home_mod,
+                    &mut interner,
+                    host_functions,
+                    host_effects,
+                )?
+            };
+            let idx = built_new.len();
+            built_new_index.insert(name.clone(), idx);
+            built_new.push(lm);
+        }
+
+        // All builds succeeded: commit transactionally to `self`.
+        let mut staged: HashMap<String, LoadedModule> = HashMap::with_capacity(built_new.len());
+        for (name, lm) in build_order.into_iter().zip(built_new) {
+            staged.insert(name, lm);
+        }
+
+        self.interner = interner;
+        self.db = db;
+        self.views = views;
+
+        // Replace existing invalidated / redefined modules in place, keeping their indices.
+        for (name, &existing_idx) in &self.module_index {
+            if let Some(lm) = staged.remove(name) {
+                self.modules[existing_idx] = lm;
+            }
+        }
+        // Append brand-new modules in source declaration order.
+        for name in &unique_src_names {
+            if let Some(lm) = staged.remove(name) {
+                let idx = self.modules.len();
+                self.module_index.insert(name.clone(), idx);
+                self.modules.push(lm);
+            }
+        }
+        // Append commands mapped to their resolved indices.
+        for (mod_name, cmd) in parsed_commands {
+            if let Some(&idx) = self.module_index.get(&mod_name) {
+                self.commands.push((idx, cmd));
+            }
+        }
+        Ok(src_names
+            .iter()
+            .map(|name| self.module_index[name])
+            .collect())
+    }
+
+    /// Compile an ephemeral overlay extending this immutable base program without mutating `self`
+    /// or cloning base [`LoadedModule`]s.
+    ///
+    /// When `target_module` is `Some(target)`, only the transitive extension/invalidated dependency
+    /// closure of `target` is compiled (ending with `target`), skipping unrelated sibling modules
+    /// in `src`. When `None`, every module declared in `src` (plus any invalidated base dependents)
+    /// is compiled.
+    pub fn compile_extension(
+        &self,
+        src: &str,
+        target_module: Option<&str>,
+    ) -> Result<ProgramExtension, String> {
+        self.compile_extension_with_host_functions(
+            src,
+            target_module,
+            &HostFunctionCatalog::default(),
+        )
+    }
+
+    /// Compile a forked overlay against the supplied strict-reducer capability catalog.
+    pub fn compile_extension_with_host_functions(
+        &self,
+        src: &str,
+        target_module: Option<&str>,
+        host_functions: &HostFunctionCatalog,
+    ) -> Result<ProgramExtension, String> {
+        self.compile_extension_with_host_catalogs(
+            src,
+            target_module,
+            host_functions,
+            &HostEffectCatalog::default(),
+        )
+    }
+
+    /// Compile a forked overlay against both strict-reducer and host-effect catalogs.
+    pub fn compile_extension_with_host_catalogs(
+        &self,
+        src: &str,
+        target_module: Option<&str>,
+        host_functions: &HostFunctionCatalog,
+        host_effects: &HostEffectCatalog,
+    ) -> Result<ProgramExtension, String> {
+        let mut interner = self.interner.clone();
+        let mut db = self.db.clone();
+        let mut views = self.views.clone();
+
+        let default_module = self.modules.last().map(|lm| lm.built.name.as_str());
+        let ParsedExtensionSource {
+            modules: pre,
+            views: pre_views,
+            commands: parsed_commands,
+        } = parse_extension_source(src, default_module, &mut interner)?;
+
+        let mut redefined_seeds: HashSet<DepRef> = HashSet::new();
+        let mut src_name_set: HashSet<String> = HashSet::with_capacity(pre.len());
+        let mut unique_src_names: Vec<String> = Vec::with_capacity(pre.len());
+        for pm in pre {
+            if self.db.get(&pm.name).is_some() || self.module_index.contains_key(&pm.name) {
+                redefined_seeds.insert(DepRef::Module(pm.name.clone()));
+            }
+            if src_name_set.insert(pm.name.clone()) {
+                unique_src_names.push(pm.name.clone());
+            }
+            db.insert(pm);
+        }
+
+        for v in pre_views {
+            if self.views.contains(&v.name) {
+                redefined_seeds.insert(DepRef::View(v.name.clone()));
+            }
+            validate_view_with_host_catalogs(
+                &v,
+                &db,
+                &views,
+                &mut interner,
+                host_functions,
+                host_effects,
+            )?;
+            views.insert(v);
+        }
+
+        let invalidated =
+            compute_invalidated_modules(&redefined_seeds, &db, &views, &self.module_index);
+
+        let build_order = match target_module {
+            None => {
+                let mut candidates: Vec<String> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                if !invalidated.is_empty() {
+                    let mut inv_existing: Vec<(usize, String)> = invalidated
+                        .iter()
+                        .filter(|name| !src_name_set.contains(*name))
+                        .filter_map(|name| {
+                            self.module_index
+                                .get(name)
+                                .map(|&idx| (idx, name.clone()))
+                        })
+                        .collect();
+                    inv_existing.sort_unstable_by_key(|(idx, _)| *idx);
+                    for (_, name) in inv_existing {
+                        if seen.insert(name.clone()) {
+                            candidates.push(name);
+                        }
+                    }
+                }
+                for name in &unique_src_names {
+                    if seen.insert(name.clone()) {
+                        candidates.push(name.clone());
+                    }
+                }
+                topological_module_order(&candidates, &db, &views)
+            }
+            Some(target) => {
+                if db.get(target).is_none() {
+                    return Err(format!("unknown module `{target}`"));
+                }
+                let closure = compute_target_module_closure(target, &db, &views);
+                let mut candidates: Vec<String> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                // Invalidated existing modules in base index order (excluding target so target is last).
+                if !invalidated.is_empty() {
+                    let mut inv_existing: Vec<(usize, String)> = invalidated
+                        .iter()
+                        .filter(|name| {
+                            name.as_str() != target
+                                && closure.contains(*name)
+                                && !src_name_set.contains(*name)
+                        })
+                        .filter_map(|name| {
+                            self.module_index
+                                .get(name)
+                                .map(|&idx| (idx, name.clone()))
+                        })
+                        .collect();
+                    inv_existing.sort_unstable_by_key(|(idx, _)| *idx);
+                    for (_, name) in inv_existing {
+                        if seen.insert(name.clone()) {
+                            candidates.push(name);
+                        }
+                    }
+                }
+                // Modules declared in `src` that belong to `target`'s closure (excluding target).
+                for name in &unique_src_names {
+                    if name != target
+                        && closure.contains(name)
+                        && seen.insert(name.clone())
+                    {
+                        candidates.push(name.clone());
+                    }
+                }
+                // Always include `target` last so `module_index.get(target)` is present in the
+                // returned `ProgramExtension`.
+                candidates.push(target.to_string());
+                topological_module_order(&candidates, &db, &views)
+            }
+        };
+
+        let mut ext_modules: Vec<LoadedModule> = Vec::with_capacity(build_order.len());
+        let mut ext_module_index: HashMap<String, usize> = HashMap::with_capacity(build_order.len());
+        for name in &build_order {
+            let imports = db
+                .get(name)
+                .map(|pm| pm.imports.clone())
+                .unwrap_or_default();
+            crate::prelude::ensure_builtins(&imports, &mut db, &mut interner);
+            let lm = {
+                let ext_built = &ext_modules;
+                let ext_ix = &ext_module_index;
+                let base_built = &self.modules;
+                let base_ix = &self.module_index;
+                let home_mod = |n: &str| {
+                    if let Some(&ix) = ext_ix.get(n) {
+                        return Some(&ext_built[ix]);
+                    }
+                    if !invalidated.contains(n) && !src_name_set.contains(n) {
+                        return base_ix.get(n).map(|&ix| &base_built[ix]);
+                    }
+                    None
+                };
+                flatten_and_build_with_host_catalogs(
+                    name,
+                    &db,
+                    &views,
+                    &home_mod,
+                    &mut interner,
+                    host_functions,
+                    host_effects,
+                )?
+            };
+            let idx = ext_modules.len();
+            ext_module_index.insert(name.clone(), idx);
+            ext_modules.push(lm);
+        }
+
+        let mut ext_commands = Vec::new();
+        for (mod_name, cmd) in parsed_commands {
+            if let Some(&idx) = ext_module_index.get(&mod_name) {
+                ext_commands.push((idx, cmd));
+            }
+        }
+
+        Ok(ProgramExtension {
+            interner,
+            db,
+            views,
+            modules: ext_modules,
+            module_index: ext_module_index,
+            commands: ext_commands,
+        })
+    }
 }
 
 #[cfg(test)]
