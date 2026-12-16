@@ -983,6 +983,25 @@ impl<'ctx> StrictReduceCtx<'ctx> {
         }
     }
 
+    /// Immediate children at rule-rewritable positions, in the same order and
+    /// with the same multiplicities as successor enumeration. This consults
+    /// `frozen`, independently of the equational reduction strategy.
+    pub fn unfrozen_children<'a>(
+        &'a self,
+        dag: DagRef<'ctx>,
+    ) -> impl Iterator<Item = DagRef<'ctx>> + 'a {
+        let symbol = self.signature.symbol(self.top(dag));
+        self.children(dag)
+            .enumerate()
+            .filter_map(move |(i, child)| (!symbol.is_frozen_arg(i)).then_some(child))
+    }
+
+    /// Read the registered effect at this node without stamping or dispatching it.
+    pub fn host_effect_key(&self, dag: DagRef<'ctx>) -> Option<&crate::effect::HostEffectKey> {
+        let binding = self.signature.symbol(self.top(dag)).host_effect_binding()?;
+        Some(self.signature.host_effect_key(binding))
+    }
+
     /// Test whether a normal DAG contains no variables.
     pub fn is_ground(&self, dag: NormalDag<'ctx>) -> bool {
         let mut pending = vec![dag.0.id];

@@ -1698,7 +1698,13 @@ impl Signature {
         {
             return false;
         }
-        self.symbols.get_mut(sym).frozen = Some(raw.iter().map(|&position| position - 1).collect());
+        let frozen = Some(raw.iter().map(|&position| position - 1).collect());
+        if self.symbols.get(sym).frozen != frozen {
+            self.symbols.get_mut(sym).frozen = frozen;
+            // A strict reducer can inspect these positions. Its previous
+            // normal form (including a declined call) may no longer apply.
+            self.eq_epoch += 1;
+        }
         true
     }
 
@@ -6438,7 +6444,8 @@ impl Engine {
         self.sig_mut().set_frozen(sym, raw)
     }
 
-    pub(crate) fn is_frozen_arg(&self, sym: SymbolId, arg: usize) -> bool {
+    /// Whether rule rewriting below the zero-based argument is frozen.
+    pub fn is_frozen_arg(&self, sym: SymbolId, arg: usize) -> bool {
         self.sig.symbol(sym).is_frozen_arg(arg)
     }
 

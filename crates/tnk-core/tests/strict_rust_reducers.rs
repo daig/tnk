@@ -312,6 +312,64 @@ fn unary_engine(catalog: HostFunctionCatalog, key: &str) -> (Engine, SortId, Sym
 }
 
 #[test]
+fn reducer_sees_only_unfrozen_occurrences_and_their_effect_keys() {
+    use tnk_core::effect::{HostEffectCatalog, HostEffectDescriptor};
+    struct Inspect;
+    impl StrictReducer for Inspect {
+        fn reduce<'ctx>(
+            &self,
+            ctx: &mut StrictReduceCtx<'ctx>,
+            call: StrictCall<'ctx>,
+        ) -> Result<StrictOutcome<'ctx>, ReducerFault> {
+            let root = call.argument(0).as_ref();
+            assert!(ctx.host_effect_key(root).is_none());
+            assert_eq!(ctx.children(root).count(), 4);
+            let visible: Vec<_> = ctx.unfrozen_children(root).collect();
+            if visible.is_empty() {
+                return Ok(StrictOutcome::Reduced(ctx.reuse(call.argument(0))));
+            }
+            assert_eq!(visible.len(), 3);
+            assert_eq!(visible[0], visible[2]);
+            assert_eq!(
+                ctx.host_effect_key(visible[0]).unwrap().as_str(),
+                "test.wait"
+            );
+            assert_eq!(ctx.children(visible[1]).count(), 1);
+            assert_eq!(ctx.unfrozen_children(visible[1]).count(), 0);
+            Ok(StrictOutcome::Decline)
+        }
+    }
+    let functions = HostFunctionCatalog::builder()
+        .register("test.inspect", Inspect, unary_descriptor())
+        .unwrap()
+        .build();
+    let effects = HostEffectCatalog::builder()
+        .register("test.wait", HostEffectDescriptor::new(0))
+        .unwrap()
+        .build();
+    let mut e = Engine::with_host_catalogs(functions, effects);
+    let s = e.add_sort("S");
+    e.close_sorts();
+    let effect = e.add_op("wait", vec![], s);
+    e.bind_host_effect(effect, "test.wait").unwrap();
+    let inspect = e.add_op("inspect", vec![s], s);
+    e.bind_host_function(inspect, "test.inspect", no_hooks())
+        .unwrap();
+    let frame = e.add_op("frame", vec![s; 4], s);
+    let quote = e.add_op("quote", vec![s], s);
+    assert!(e.set_frozen(frame, &[2]));
+    assert!(e.set_frozen(quote, &[]));
+    assert!(e.is_frozen_arg(frame, 1));
+    let request = e.make_const(effect);
+    let stored = e.make_free(quote, vec![request]);
+    let arms = e.make_free(frame, vec![request, request, stored, request]);
+    let subject = e.make_free(inspect, vec![arms]);
+    assert_eq!(e.try_reduce(subject).unwrap(), subject);
+    assert!(e.set_frozen(frame, &[]));
+    assert_eq!(e.try_reduce(subject).unwrap(), arms);
+}
+
+#[test]
 fn catalog_is_shareable_and_normal_form_cache_invokes_host_once() {
     fn assert_send_sync_static<T: Send + Sync + 'static>() {}
     fn assert_reducer<T: StrictReducer>() {}
