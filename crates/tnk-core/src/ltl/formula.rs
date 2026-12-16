@@ -17,6 +17,17 @@ pub struct TemporalHooks {
     pub release_symbol: SymbolId,
 }
 
+impl TemporalHooks {
+    /// Resolve connectives by their signature hooks, including overloaded
+    /// spellings such as the integer and temporal negation operators.
+    pub fn for_model_checker(engine: &Engine, symbol: SymbolId) -> Option<Self> {
+        match engine.symbol(symbol).special()? {
+            crate::symbol::SpecialOp::ModelCheck { hooks } => Some(hooks.temporal),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) type FormulaId = usize;
 
 /// One structurally interned formula node. Its discriminant order follows `LogicFormula::Op`.
@@ -352,6 +363,38 @@ mod tests {
                 atom,
             },
         )
+    }
+
+    #[test]
+    fn finite_graph_checks_all_starts_without_totalizing_cutoffs() {
+        use crate::effect::StepBudget;
+        use crate::ltl::{FiniteFormula, FiniteGraph, Lasso};
+
+        let (mut engine, s) = setup();
+        let p = engine.make_const(s.p);
+        let property = FiniteFormula::from_nnf(&engine, &s.hooks, p).unwrap();
+        assert_eq!(property.propositions().collect::<Vec<_>>(), vec![p]);
+        let labels = [vec![true], vec![true], vec![false]];
+        let transitions = [vec![], vec![0, 2], vec![2]];
+        let graph = |initial| FiniteGraph {
+            initial,
+            successors: &transitions,
+            labels: &labels,
+        };
+        let mut budget = StepBudget::new(None);
+        assert_eq!(property.find_lasso(graph(&[0]), &mut budget).unwrap(), None);
+        assert_eq!(
+            property.find_lasso(graph(&[0, 1]), &mut budget).unwrap(),
+            Some(Lasso {
+                lead_in: vec![(1, 1)],
+                cycle: vec![(2, 0)],
+            })
+        );
+        assert!(
+            property
+                .find_lasso(graph(&[1]), &mut StepBudget::new(Some(0)))
+                .is_err()
+        );
     }
 
     #[test]

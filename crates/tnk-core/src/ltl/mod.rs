@@ -14,3 +14,4 @@ mod transition;
 mod vwaa;
 
 pub use formula::TemporalHooks;
+pub use model_check::{FiniteFormula, FiniteGraph, Lasso};

@@ -59,16 +59,20 @@ impl<'a, S: System> ModelChecker<'a, S> {
     }
 
     pub(crate) fn find_counterexample(&mut self) -> Option<Counterexample> {
+        self.find_from(0)
+    }
+
+    fn find_from(&mut self, initial: usize) -> Option<Counterexample> {
         let mut search = Search {
             system: &mut *self.system,
-            intersection_states: vec![StateSet::default()],
+            intersection_states: (0..=initial).map(|_| StateSet::default()).collect(),
             cycle_state: None,
             path: VecDeque::new(),
             cycle: VecDeque::new(),
         };
         let found = self.property.initial_states().iter().any(|property_state| {
             !search.system.aborted()
-                && search.dfs1_property_transitions(&self.property, 0, property_state)
+                && search.dfs1_property_transitions(&self.property, initial, property_state)
         });
         if search.system.aborted() {
             return None;
@@ -77,6 +81,126 @@ impl<'a, S: System> ModelChecker<'a, S> {
             lead_in: search.path.into_iter().collect(),
             cycle: search.cycle.into_iter().collect(),
         })
+    }
+}
+
+/// An explicitly indexed system. A state with no outgoing arcs has no
+/// infinite continuation. Callers supply any desired stuttering arcs.
+pub struct FiniteGraph<'a> {
+    pub initial: &'a [usize],
+    pub successors: &'a [Vec<usize>],
+    /// One row per state in the order returned by FiniteFormula::propositions.
+    pub labels: &'a [Vec<bool>],
+}
+
+/// Source state and outgoing transition ordinal for every step, including
+/// the closing edge from the last cycle state to the first.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lasso {
+    pub lead_in: Vec<(usize, usize)>,
+    pub cycle: Vec<(usize, usize)>,
+}
+
+struct IndexedSystem<'a> {
+    graph: FiniteGraph<'a>,
+    budget: &'a mut crate::effect::StepBudget,
+    fault: Option<ReducerFault>,
+}
+
+impl System for IndexedSystem<'_> {
+    fn get_next_state(&mut self, state: usize, transition: usize) -> Option<usize> {
+        self.graph.successors[state].get(transition).copied()
+    }
+
+    fn check_proposition(&mut self, state: usize, proposition: usize) -> bool {
+        self.graph.labels[state][proposition]
+    }
+
+    fn tick(&mut self) -> bool {
+        if self.fault.is_none() {
+            self.fault = self.budget.charge(1).err();
+        }
+        !self.aborted()
+    }
+
+    fn aborted(&self) -> bool {
+        self.fault.is_some()
+    }
+}
+
+/// A rooted formula over an external finite graph, independent of rewriting.
+pub struct FiniteFormula(BuiltFormula);
+
+impl FiniteFormula {
+    /// Compile a formula in negation normal form. To check a universal
+    /// property, supply its normalized negation and look for a satisfying run.
+    pub fn from_nnf(
+        engine: &crate::engine::Engine,
+        hooks: &super::TemporalHooks,
+        root: DagId,
+    ) -> Option<Self> {
+        build_formula(engine, hooks, root).map(Self)
+    }
+
+    pub fn propositions(&self) -> impl Iterator<Item = DagId> + '_ {
+        (0..self.0.propositions_len()).map(|i| self.0.proposition(i))
+    }
+
+    /// Search all starts without inserting a synthetic initial state.
+    /// All indices must be in range and every label row must have one
+    /// entry per proposition. Parallel unlabelled arcs are interchangeable.
+    pub fn find_lasso(
+        &self,
+        graph: FiniteGraph<'_>,
+        budget: &mut crate::effect::StepBudget,
+    ) -> Result<Option<Lasso>, ReducerFault> {
+        let n = graph.successors.len();
+        assert_eq!(n, graph.labels.len());
+        assert!(
+            graph
+                .labels
+                .iter()
+                .all(|row| row.len() == self.0.propositions_len())
+        );
+        assert!(
+            graph
+                .initial
+                .iter()
+                .chain(graph.successors.iter().flatten())
+                .all(|&i| i < n)
+        );
+        let successors = graph.successors;
+        let initial = graph.initial;
+        let mut system = IndexedSystem {
+            graph,
+            budget,
+            fault: None,
+        };
+        let bdd = BddContext::new(self.0.propositions_len());
+        let mut checker = ModelChecker::new(&mut system, &bdd, &self.0.formula, self.0.root);
+        for &start in initial {
+            let result = checker.find_from(start);
+            if let Some(fault) = checker.system.fault.take() {
+                return Err(fault);
+            }
+            if let Some(run) = result {
+                let steps = |path: &[usize]| {
+                    path.iter()
+                        .enumerate()
+                        .map(|(i, &from)| {
+                            let to = path.get(i + 1).copied().unwrap_or(run.cycle[0]);
+                            let edge = successors[from].iter().position(|&v| v == to).unwrap();
+                            (from, edge)
+                        })
+                        .collect()
+                };
+                return Ok(Some(Lasso {
+                    lead_in: steps(&run.lead_in),
+                    cycle: steps(&run.cycle),
+                }));
+            }
+        }
+        Ok(None)
     }
 }
 
