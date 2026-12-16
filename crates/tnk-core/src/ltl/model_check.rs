@@ -88,7 +88,20 @@ struct ActiveGraphContext<'runtime, 'signature, 'descent> {
 
 impl GraphContext for ActiveGraphContext<'_, '_, '_> {
     fn graph_state_successors(&mut self, root: DagId) -> Result<RawSuccessors, ReducerFault> {
-        self.runtime.state_successors_deferred(self.signature, root)
+        let mut batch = self
+            .runtime
+            .state_successors_deferred(self.signature, root)?;
+        // Stable partition before StateGraph deduplicates targets. Thus the
+        // first assumed-only successor ends the concrete ordinal sequence,
+        // even with parallel rules or lazy successor enumeration.
+        if let Some(assumed) = self.runtime.model_check_assumption {
+            batch.entries.sort_by_key(|entry| {
+                self.signature
+                    .rule_label(entry.rule_id)
+                    .is_some_and(|l| assumed(l))
+            });
+        }
+        Ok(batch)
     }
 
     fn graph_replay_rewrites(&mut self, rewrites: u64) {
@@ -123,6 +136,8 @@ struct RewriteSystem<'runtime, 'signature, 'descent, 'formula, 'hooks> {
     formula: &'formula BuiltFormula,
     hooks: &'hooks ModelCheckerHooks,
     deadlocks: BTreeSet<usize>,
+    concrete_only: bool,
+    skipped: bool,
     fault: Option<ReducerFault>,
 }
 
@@ -142,7 +157,14 @@ impl System for RewriteSystem<'_, '_, '_, '_, '_> {
                 .get_next_state(&mut context, state, transition, max_states)
         };
         match successor {
-            Ok(GetNextOutcome::Successor(successor)) => return Some(successor.state),
+            Ok(GetNextOutcome::Successor(successor)) => {
+                if self.concrete_only && self.preferred_rule(state, successor.state).is_none() {
+                    // This is a cut in the concrete projection, never a deadlock.
+                    self.skipped = true;
+                    return None;
+                }
+                return Some(successor.state);
+            }
             Ok(GetNextOutcome::Exhausted) => {}
             Ok(GetNextOutcome::StateCapPruned) => {
                 self.fault = Some(ReducerFault::state_limit_exceeded(
@@ -207,6 +229,17 @@ impl System for RewriteSystem<'_, '_, '_, '_, '_> {
 }
 
 impl RewriteSystem<'_, '_, '_, '_, '_> {
+    fn preferred_rule(&self, source: usize, target: usize) -> Option<u32> {
+        let assumed = self.runtime.model_check_assumption;
+        self.graph
+            .arc_rules(source, target)?
+            .iter()
+            .copied()
+            .find(|&id| {
+                !assumed.is_some_and(|test| self.signature.rule_label(id).is_some_and(|l| test(l)))
+            })
+    }
+
     fn label_dag(&mut self, source: usize, target: usize) -> DagId {
         if source == target
             && self.deadlocks.contains(&source)
@@ -221,10 +254,8 @@ impl RewriteSystem<'_, '_, '_, '_, '_> {
         }
 
         let rule = self
-            .graph
-            .arc_rules(source, target)
-            .and_then(|rules| rules.first())
-            .copied()
+            .preferred_rule(source, target)
+            .or_else(|| self.graph.arc_rules(source, target)?.first().copied())
             .expect("lasso transition must be a recorded state-graph arc");
         match self.signature.rule_label(rule).cloned() {
             Some(label) => {
@@ -317,6 +348,8 @@ pub(crate) fn check_rewrite_system(
     let graph = StateGraph::new(initial_root, *initial);
     let mut system = RewriteSystem {
         graph,
+        concrete_only: runtime.model_check_assumption.is_some(),
+        skipped: false,
         runtime,
         signature,
         descent,
@@ -327,7 +360,13 @@ pub(crate) fn check_rewrite_system(
     };
     let mut checker = ModelChecker::new(&mut system, &bdd, &formula.formula, formula.root);
     let property_automaton_states = checker.property_state_count();
-    let counterexample = checker.find_counterexample();
+    // One graph, property automaton and budget. The concrete product decides
+    // realizability. Only the full product can establish universal coverage.
+    let mut counterexample = checker.find_counterexample();
+    if counterexample.is_none() && checker.system.skipped && !checker.system.aborted() {
+        checker.system.concrete_only = false;
+        counterexample = checker.find_counterexample();
+    }
     drop(checker);
     if let Some(fault) = system.fault.take() {
         system.runtime.defer_reducer_fault(fault);

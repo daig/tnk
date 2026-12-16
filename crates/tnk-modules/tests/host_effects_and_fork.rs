@@ -441,9 +441,8 @@ fn surface_dag_envelope_roundtrip_across_differently_ordered_modules() {
     assert_eq!(rendered_b, "combine(box(5), call(\"hi\"))");
 }
 
-#[test]
-fn ltl_surface_module_aborts_on_step_budget_and_state_limit_without_spurious_deadlock() {
-    let full_src = format!(
+fn ltl_source() -> String {
+    format!(
         r#"{MINI_PRELUDE}
     fmod QID is
       sort Qid .
@@ -521,7 +520,12 @@ fn ltl_surface_module_aborts_on_step_budget_and_state_limit_without_spurious_dea
       rl [step] : st(N) => st(s N) .
     endm
     "#
-    );
+    )
+}
+
+#[test]
+fn ltl_surface_module_aborts_on_step_budget_and_state_limit_without_spurious_deadlock() {
+    let full_src = ltl_source();
     let mut prog = load_program_with_host_catalogs(
         &full_src,
         &HostFunctionCatalog::default(),
@@ -566,4 +570,61 @@ fn ltl_surface_module_aborts_on_step_budget_and_state_limit_without_spurious_dea
         .expect_err("state cap must abort with StateLimitExceeded, not false deadlock counterexample");
     assert!(err2.is_state_limit_exceeded(), "unexpected fault: {err2}");
     assert_eq!(child2.rewrites(), 0);
+}
+
+#[test]
+fn model_check_prefers_an_unassumed_prefix_and_cycle_only_when_requested() {
+    let source = ltl_source()
+        + r#"
+    mod WITNESS is
+      protecting MODEL-CHECKER-MIN .
+      ops a b c d e f : -> State [ctor] .
+      rl [assume-short] : a => c .
+      rl [start] : a => b .
+      rl [continue] : b => c .
+      rl [assume-cycle] : c => c .
+      rl [real-cycle] : c => c .
+      rl [assume-other] : d => e .
+      rl [only-loop] : e => e .
+      rl [assume-repeat] : f => f .
+    endm
+    "#;
+    let mut program = load_program_with_host_catalogs(
+        &source,
+        &HostFunctionCatalog::default(),
+        &HostEffectCatalog::default(),
+    )
+    .unwrap();
+    let module = &program.modules[program.module_index["WITNESS"]];
+    let mut run = |start: &str, prefer: bool| {
+        let tokens = tokenize(
+            &format!("modelCheck({start}, False)"),
+            &mut program.interner,
+        );
+        let parsed = module
+            .parse_command_term(&program.interner, &tokens)
+            .unwrap();
+        let mut engine = module.fork_engine();
+        if prefer {
+            engine.set_model_check_assumption(Some(|label| label.starts_with("assume-")));
+        }
+        let dag = module
+            .build_command_dag_into(&mut engine, &program.interner, &parsed)
+            .unwrap();
+        let result = engine.try_reduce(dag).unwrap();
+        module.print_raw_with_engine(&engine, &program.interner, result)
+    };
+    let ordinary = run("a", false);
+    assert!(
+        ordinary.contains("assume-short") && ordinary.contains("assume-cycle"),
+        "{ordinary}"
+    );
+    let concrete = run("a", true);
+    for label in ["start", "continue", "real-cycle"] {
+        assert!(concrete.contains(label), "{concrete}");
+    }
+    assert!(!concrete.contains("assume-"));
+    // A state cut off by the filter must never gain a deadlock self-loop.
+    assert!(run("d", true).contains("assume-other"));
+    assert!(run("f", true).contains("assume-repeat"));
 }

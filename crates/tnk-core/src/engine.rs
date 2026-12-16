@@ -932,6 +932,7 @@ pub(crate) struct Runtime {
     narrowing_count: u64,
     /// Completed model-check statistics waiting for the command layer to consume them.
     model_check_stats: Vec<ModelCheckStats>,
+    pub(crate) model_check_assumption: Option<fn(&str) -> bool>,
     /// Completed satisfiability statistics waiting for the command layer to consume them.
     sat_solve_stats: Vec<SatSolveStats>,
     /// Next value of each `CounterSymbol` operator, keyed by symbol; an absent entry means 0. A
@@ -8805,6 +8806,14 @@ impl Engine {
             .as_mut()
             .map(std::mem::take)
             .unwrap_or_default()
+    }
+
+    /// Prefer a lasso whose entire prefix and cycle avoid these rule labels.
+    /// If only the upper-bound graph refutes the property, the returned lasso
+    /// retains its assumption labels so the caller can withhold a witness.
+    /// Ordinary model checking and search are unchanged by default.
+    pub fn set_model_check_assumption(&mut self, assumed: Option<fn(&str) -> bool>) {
+        self.rt.model_check_assumption = assumed;
     }
 
     /// Take model-check statistics recorded since the previous call.
