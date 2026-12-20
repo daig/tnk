@@ -172,7 +172,22 @@ pub fn parse(
                 match prod.rhs[dot] {
                     GSym::N(nt) => {
                         // Predict: add every production of `nt`, starting here.
-                        for &p in g.productions_for(nt) {
+                        let productions = g.productions_for(nt);
+                        let Some(&first) = productions.first() else {
+                            continue;
+                        };
+                        // Only seeding and prediction insert dot-zero items, always as
+                        // a complete list before the next work-list item runs.
+                        // Exhaustion aborts the parse, so a partial list is never reused.
+                        if seen[j].contains(&Item {
+                            prod: first,
+                            dot: 0,
+                            origin: j as u32,
+                        }) {
+                            effort.charge_many(productions.len(), j)?;
+                            continue;
+                        }
+                        for &p in productions {
                             effort.charge(j)?;
                             add(
                                 g,
@@ -316,21 +331,145 @@ fmod NATB is
 endfm
 ";
 
-    /// Build NATB, returning a recognizer closure `accepts(term_text) -> bool` over the shared interner.
-    /// `FnMut` because lexing a term may intern fresh numerals; operator/punctuation tokens keep the ids
-    /// they were interned with at grammar-build time, so the grammar's `Terminal::Tok`s still match.
-    fn natb_recognizer() -> impl FnMut(&str) -> bool {
+    fn natb() -> (CompiledGrammar, Interner) {
         let mut i = Interner::new();
         let toks = tokenize(NATB, &mut i);
         let s = Parser::new(&toks, &i).parse_source().expect("parse");
         let m = build_module(&s.modules[0], &mut i).expect("build");
         let g = CompiledGrammar::compile(&build_grammar(&m, &mut i));
+        (g, i)
+    }
+
+    /// Build NATB, returning a recognizer closure `accepts(term_text) -> bool` over the shared interner.
+    /// `FnMut` because lexing a term may intern fresh numerals; operator/punctuation tokens keep the ids
+    /// they were interned with at grammar-build time, so the grammar's `Terminal::Tok`s still match.
+    fn natb_recognizer() -> impl FnMut(&str) -> bool {
+        let (g, mut i) = natb();
         move |term: &str| {
             let tokens = tokenize(term, &mut i);
             let mut effort = ParseEffort::default();
             parse(&g, &tokens, Nt::Term, &i, &mut effort)
                 .expect("parse effort")
                 .recognized(&g, Nt::Term)
+        }
+    }
+
+    // Linear deduplication and full origin scans keep this oracle independent of the
+    // chart indexes. Record the token of each individual charge, including duplicates.
+    fn reference_chart(
+        g: &CompiledGrammar,
+        tokens: &[Token],
+        start: Nt,
+        i: &Interner,
+    ) -> (Vec<Vec<Item>>, Vec<usize>) {
+        fn insert(set: &mut Vec<Item>, item: Item) {
+            if !set.contains(&item) {
+                set.push(item);
+            }
+        }
+
+        let advance = |item: Item| Item {
+            dot: item.dot + 1,
+            ..item
+        };
+        let mut sets = vec![Vec::new(); tokens.len() + 1];
+        let mut charges = Vec::new();
+        let predict = |nt, j: usize, set: &mut Vec<Item>, charges: &mut Vec<usize>| {
+            for &prod in g.productions_for(nt) {
+                charges.push(j);
+                insert(
+                    set,
+                    Item {
+                        prod,
+                        dot: 0,
+                        origin: j as u32,
+                    },
+                );
+            }
+        };
+        predict(start, 0, &mut sets[0], &mut charges);
+        for j in 0..=tokens.len() {
+            let mut index = 0;
+            while index < sets[j].len() {
+                let item = sets[j][index];
+                index += 1;
+                let prod = &g.prods[item.prod as usize];
+                match prod.rhs.get(item.dot as usize) {
+                    Some(GSym::N(nt)) => predict(*nt, j, &mut sets[j], &mut charges),
+                    Some(GSym::T(t)) => {
+                        charges.push(j);
+                        if j < tokens.len() && terminal_matches(*t, &tokens[j], i) {
+                            insert(&mut sets[j + 1], advance(item));
+                        }
+                    }
+                    None => {
+                        let (prior, current) = sets.split_at_mut(j);
+                        for &waiter in &prior[item.origin as usize] {
+                            let parent = &g.prods[waiter.prod as usize];
+                            let dot = waiter.dot as usize;
+                            if parent.rhs.get(dot) == Some(&GSym::N(prod.lhs)) {
+                                charges.push(j);
+                                if parent.bound[dot].unwrap() >= prod.prec {
+                                    insert(&mut current[0], advance(waiter));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (sets, charges)
+    }
+
+    #[test]
+    fn repeated_predictions_preserve_order_and_every_budget_boundary() {
+        use crate::grammar::NtType;
+
+        let (g, mut i) = natb();
+        let mut starts = vec![Nt::Term];
+        for prod in &g.prods {
+            if matches!(prod.lhs, Nt::Comp(_, NtType::Term)) && !starts.contains(&prod.lhs) {
+                starts.push(prod.lhs);
+            }
+        }
+        assert!(starts.len() >= 3);
+        for term in [
+            "",
+            "0",
+            "s X",
+            "2 + 3 + 4",
+            "2 < 3",
+            "gcd ( 12 , 18 )",
+            "2 +",
+            "( 2 + 3",
+            "+ 3",
+        ] {
+            let tokens = tokenize(term, &mut i);
+            for &start in &starts {
+                let (sets, charges) = reference_chart(&g, &tokens, start, &i);
+                for limit in 0..=charges.len() + 1 {
+                    let mut effort = ParseEffort::new(limit as u64);
+                    let result = parse(&g, &tokens, start, &i, &mut effort);
+                    let context = || format!("{term:?}, {start:?}, budget {limit}");
+                    assert_eq!(
+                        effort.used(),
+                        limit.min(charges.len()) as u64,
+                        "{}",
+                        context()
+                    );
+                    assert_eq!(
+                        effort.remaining,
+                        limit.saturating_sub(charges.len()) as u64,
+                        "{}",
+                        context()
+                    );
+                    if let Some(&at) = charges.get(limit) {
+                        assert_eq!(result.unwrap_err(), EffortExceeded { at }, "{}", context());
+                    } else {
+                        assert_eq!(result.unwrap().sets, sets, "{}", context());
+                    }
+                }
+            }
         }
     }
 
