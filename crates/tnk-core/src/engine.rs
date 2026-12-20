@@ -10065,10 +10065,13 @@ mod tests {
             // The targeted and wildcard collapses each protect one more alien in the
             // earlier rule. Neither equation alone needs more than two slots.
             e.add_equation(Equation {
-                lhs: Term::op(union, vec![fx.clone(), x.clone()]),
+                lhs: Term::op(union, vec![x.clone(), x.clone()]),
                 rhs: fx.clone(),
                 nr_vars: 1,
             });
+            let equation = &e.sig.substitution_layout_estimates[1];
+            assert_eq!(equation.base, 2);
+            assert!(equation.abstraction_candidates.is_empty());
             check(&e, 2, 3);
             e.add_variant_equation(gx.clone(), x.clone(), 1, vec![], false);
             check(&e, 3, 4);
