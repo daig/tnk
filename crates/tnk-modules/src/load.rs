@@ -725,19 +725,17 @@ impl Program {
             db.insert(pm);
         }
 
-        for v in pre_views {
-            if self.views.contains(&v.name) {
-                redefined_seeds.insert(DepRef::View(v.name.clone()));
+        {
+            let mut validator =
+                crate::view::ViewValidator::new(&db, &mut interner, host_functions, host_effects);
+            let mut pending = pre_views.into_iter().peekable();
+            while let Some(v) = pending.next() {
+                if self.views.contains(&v.name) {
+                    redefined_seeds.insert(DepRef::View(v.name.clone()));
+                }
+                crate::view::validate_view_in_pass(&mut validator, &v, &views, pending.peek())?;
+                views.insert(v);
             }
-            validate_view_with_host_catalogs(
-                &v,
-                &db,
-                &views,
-                &mut interner,
-                host_functions,
-                host_effects,
-            )?;
-            views.insert(v);
         }
 
         let invalidated =

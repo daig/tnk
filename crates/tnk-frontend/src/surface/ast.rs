@@ -38,7 +38,7 @@ impl Diagnostic {
 }
 
 /// Parsed module skeleton. `Clone` supports import-closure flattening and module transformations.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PreModule {
     pub name: String,
     /// Line of the module-opening keyword when the declaration came from source text.
@@ -94,7 +94,7 @@ impl PreModule {
 }
 
 /// A formal module/view parameter `X :: T`: parameter name and its bounding theory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Parameter {
     pub name: String,
     pub theory: String,
@@ -111,7 +111,7 @@ pub enum ModuleKind {
 
 /// An import declaration. Flattening imports the same declarations for all three modes; the mode is
 /// retained for reflection, while no-junk and no-confusion obligations are not enforced.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Import {
     pub mode: ImportMode,
     pub expr: ModuleExpr,
@@ -126,7 +126,7 @@ pub enum ImportMode {
 
 /// A module expression: named module, sum, renaming, or parameterized instantiation with one module/view
 /// argument per formal parameter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ModuleExpr {
     Named(String),
     Sum(Box<ModuleExpr>, Box<ModuleExpr>),
@@ -142,7 +142,7 @@ pub enum ModuleExpr {
 /// [`dom_range`](RenameItem::Op::dom_range), so only the overload family that profile names is renamed.
 /// A `label l to m` item renames a statement label.
 // Renames are short-lived parser ASTs; retaining attributes inline avoids one allocation per op mapping.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum RenameItem {
     Sort {
@@ -207,7 +207,7 @@ pub enum OpMap {
 
 /// One operator declaration `op <name> : <domain> -> <range> [<attrs>] .` (or `ops …` expanded to one
 /// `OpDecl` per name).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OpDecl {
     /// The mixfix name as raw tokens (`[_+_]`, `[s_]`, `[<_, ,, _>]`, `[gcd]`).
     pub name: Vec<Token>,
@@ -220,14 +220,14 @@ pub struct OpDecl {
     pub attrs: Attrs,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VarDecl {
     pub names: Vec<String>,
     pub sort: String,
 }
 
 /// Operator attributes (`[assoc comm id: … ctor iter prec gather strat special ditto]`).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Attrs {
     pub assoc: bool,
     pub comm: bool,
@@ -296,7 +296,7 @@ pub enum GatherElem {
 
 /// A `special (id-hook … op-hook … term-hook …)` directive, resolved to a typed kernel hook while the
 /// signature is built.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct SpecialSpec {
     /// `(class_name, data_tokens)` — e.g. `("ACU_NumberOpSymbol", ["+"])`, `("BranchSymbol", [])`.
     pub id_hook: Option<(String, Vec<String>)>,
@@ -310,7 +310,7 @@ pub struct SpecialSpec {
 /// The `[nonexec]` statement attribute marks an axiom that is *not* applied during
 /// reduction/rewriting — a proof obligation (theory axioms are all `[nonexec]`, but a module statement may
 /// be too). Such statements parse and carry through flattening, but are skipped when loading the engine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     Eq {
         lhs: Vec<Token>,
@@ -343,7 +343,7 @@ pub enum Statement {
 
 /// A strategy declaration names a strategy, its argument sorts, and the subject sort after `@`.
 /// `strats` expands to one declaration per name.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StratDecl {
     pub name: String,
     pub domain: Vec<String>,
@@ -363,7 +363,7 @@ pub struct StratDecl {
 /// now. An unconditional definition's parameters and body term bubbles are parsed against its home grammar
 /// whenever the strategy program is compiled: for each strategy command, and once per module build to report
 /// a definition that does not resolve.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StratDef {
     pub name: String,
     pub params: Vec<Vec<Token>>,
@@ -400,7 +400,7 @@ pub enum StratSugar {
     OrElse,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StratExpr {
     /// `idle` — pass the subject through unchanged (one solution).
     Idle,
