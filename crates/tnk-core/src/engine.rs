@@ -539,6 +539,8 @@ pub(crate) struct Signature {
     host_effect_bindings: Vec<ResolvedHostEffectBinding>,
     /// One-way lifecycle guard: semantic execution prevents later host attachment or replacement.
     host_bindings_sealed: Cell<bool>,
+    /// Sticky across forks, including callbacks that declined without rewriting.
+    strict_reducer_called: Cell<bool>,
 }
 
 /// Sorts used to classify quoted-identifier constants; see [`Signature::qid_class`].
@@ -1032,6 +1034,7 @@ impl Default for Signature {
             host_effects: HostEffectCatalog::default(),
             host_effect_bindings: Vec::default(),
             host_bindings_sealed: Cell::new(false),
+            strict_reducer_called: Cell::new(false),
         }
     }
 }
@@ -4831,6 +4834,7 @@ impl Runtime {
         let result_range = sig.compute_sort(symbol, &argument_sorts);
         debug_assert_eq!(arguments.len(), resolved.arity);
         let reducer = sig.host_reducer(binding);
+        sig.strict_reducer_called.set(true);
         let outcome = invoke_strict(
             self,
             sig,
@@ -6568,6 +6572,12 @@ impl Engine {
     pub fn prepare_identities(&mut self) {
         self.try_prepare_identities()
             .unwrap_or_else(|fault| panic!("{fault}"));
+    }
+
+    /// Whether this signature (including any runtime sharing it) has called a strict host
+    /// reducer. Module builders can use this to avoid eliding callbacks on a repeated build.
+    pub fn strict_reducer_called(&self) -> bool {
+        self.sig.strict_reducer_called.get()
     }
 
     /// Fallible identity materialization for module-build boundaries.

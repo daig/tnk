@@ -27,6 +27,11 @@ impl Interner {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Number of distinct strings in this append-only interner.
+    pub fn symbol_count(&self) -> usize {
+        self.strings.len()
+    }
+
     pub fn intern(&mut self, s: &str) -> Sym {
         if let Some(&sym) = self.lookup.get(s) {
             return sym;

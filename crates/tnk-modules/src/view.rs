@@ -5,14 +5,12 @@
 //! profiles. Theory axioms remain proof obligations rather than executable validation tests.
 
 use std::collections::{HashMap, HashSet};
+use tnk_core::effect::HostEffectCatalog;
 use tnk_core::sort::SortId;
 use tnk_frontend::lex::{Interner, Token};
-use tnk_core::effect::HostEffectCatalog;
-use tnk_frontend::load::{
-    build_loaded_module_with_host_catalogs, build_logic_command_parses,
-};
+use tnk_frontend::load::{build_loaded_module_with_host_catalogs, build_logic_command_parses};
 use tnk_frontend::sig::syntax::{BuiltModule, OpProfile};
-use tnk_frontend::surface::ast::{ModuleExpr, OpMap, VarDecl, ViewDecl};
+use tnk_frontend::surface::ast::{ModuleExpr, OpMap, PreModule, VarDecl, ViewDecl};
 use tnk_frontend::surface::sort_spelling::{kind_components, kind_representative};
 
 use crate::db::ModuleDb;
@@ -261,6 +259,57 @@ pub fn validate_view_with_host_catalogs(
     host_functions: &tnk_core::host::HostFunctionCatalog,
     host_effects: &HostEffectCatalog,
 ) -> Result<(), String> {
+    let mut pass = ViewValidator::new(db, interner, host_functions, host_effects);
+    validate_view_in_pass(&mut pass, v, views, None)
+}
+
+struct ValidationTarget {
+    flat: PreModule,
+    symbols: usize,
+    built: BuiltModule,
+}
+
+/// One validation pass over a fixed module database and catalogs. Only the view table
+/// changes between declarations, so both sides must still be flattened on every call.
+pub(crate) struct ViewValidator<'a> {
+    db: &'a ModuleDb,
+    interner: &'a mut Interner,
+    host_functions: &'a tnk_core::host::HostFunctionCatalog,
+    host_effects: &'a HostEffectCatalog,
+    previous: Option<Box<ValidationTarget>>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl<'a> ViewValidator<'a> {
+    pub(crate) fn new(
+        db: &'a ModuleDb,
+        interner: &'a mut Interner,
+        host_functions: &'a tnk_core::host::HostFunctionCatalog,
+        host_effects: &'a HostEffectCatalog,
+    ) -> Self {
+        Self {
+            db,
+            interner,
+            host_functions,
+            host_effects,
+            previous: None,
+            #[cfg(test)]
+            hits: 0,
+        }
+    }
+}
+
+pub(crate) fn validate_view_in_pass(
+    pass: &mut ViewValidator<'_>,
+    v: &ViewDecl,
+    views: &ViewDb,
+    next: Option<&ViewDecl>,
+) -> Result<(), String> {
+    let db = pass.db;
+    let interner = &mut *pass.interner;
+    let host_functions = pass.host_functions;
+    let host_effects = pass.host_effects;
     let from_name = expr_base_name(&v.from)?;
     let to_name = expr_base_name(&v.to)?;
 
@@ -324,20 +373,26 @@ pub fn validate_view_with_host_catalogs(
         sort_image.insert(source.clone(), target.to_string());
     }
 
-    let source = build_loaded_module_with_host_catalogs(
-        &from_flat,
-        interner,
-        host_functions,
-        host_effects,
-    )?
-    .built;
-    let target = build_loaded_module_with_host_catalogs(
-        &to_flat,
-        interner,
-        host_functions,
-        host_effects,
-    )?
-    .built;
+    let source =
+        build_loaded_module_with_host_catalogs(&from_flat, interner, host_functions, host_effects)?
+            .built;
+    // A newly inserted view can change an instantiation inside the same named target.
+    // Drop a stale build before starting another. Symbols are append-only within this pass.
+    let symbols = interner.symbol_count();
+    let target = if let Some(previous) = pass
+        .previous
+        .take()
+        .filter(|entry| entry.symbols == symbols && entry.flat == to_flat)
+    {
+        #[cfg(test)]
+        {
+            pass.hits += 1;
+        }
+        previous.built
+    } else {
+        build_loaded_module_with_host_catalogs(&to_flat, interner, host_functions, host_effects)?
+            .built
+    };
 
     // A sort map is a homomorphism of the order-sorted signature: connected source sorts stay connected.
     for (index, left_name) in from_flat.sorts.iter().enumerate() {
@@ -497,6 +552,18 @@ pub fn validate_view_with_host_catalogs(
             ));
         }
     }
+    // Keep no clone, and retain nothing across different targets or after the last view.
+    // A build can invoke a host reducer even without a rewrite (e.g. an identity).
+    if next.is_some_and(|next| next.params.is_empty() && next.to == v.to)
+        && symbols == interner.symbol_count()
+        && !target.engine.strict_reducer_called()
+    {
+        pass.previous = Some(Box::new(ValidationTarget {
+            flat: to_flat,
+            symbols,
+            built: target,
+        }));
+    }
     Ok(())
 }
 
@@ -512,6 +579,167 @@ mod tests {
         let toks = tokenize(src, &mut i);
         let s = Parser::new(&toks, &i).parse_source().expect("parse");
         (ModuleDb::from_modules(s.modules), s.views, i)
+    }
+
+    #[test]
+    fn only_adjacent_stable_targets_are_reused_and_term_maps_are_rechecked() {
+        let (db, views, mut i) = setup(
+            "fth E is sort S . op f : S -> S . endfth
+             fmod A is sorts S Other . op f : S -> S . op x : -> Other . endfm
+             fmod B is sort S . op f : S -> S . endfm
+             view First from E to A is endv
+             view Alternate from E to B is endv
+             view Again from E to A is endv
+             view AfterGrowth from E to A is endv
+             view Bad from E to A is op f(X:S) to term x . endv",
+        );
+        let mut table = ViewDb::new();
+        let functions = Default::default();
+        let effects = Default::default();
+        let mut pass = ViewValidator::new(&db, &mut i, &functions, &effects);
+        for index in 0..4 {
+            if index == 3 {
+                pass.interner.intern("fresh");
+            }
+            validate_view_in_pass(&mut pass, &views[index], &table, views.get(index + 1)).unwrap();
+            table.insert(views[index].clone());
+            assert_eq!(pass.previous.is_some(), index >= 2);
+            assert_eq!(pass.hits, 0);
+        }
+        let err = validate_view_in_pass(&mut pass, &views[4], &table, None).unwrap_err();
+        assert_eq!(pass.hits, 1);
+        assert!(pass.previous.is_none());
+        assert!(err.contains("does not have a sort below S"), "{err}");
+        assert_eq!(validate_view(&views[4], &db, &table, &mut i), Err(err));
+    }
+
+    #[test]
+    fn changed_view_argument_rebuilds_the_same_named_target() {
+        let (db, views, mut i) = setup(
+            "fth E is sort S . endfth
+             fth GET is sort U . op get : -> U . endfth
+             fmod COLORS is sorts U V . endfm
+             fmod BOX{X :: E} is op get : -> X$S . endfm
+             fmod USE is protecting BOX{Arg} . endfm
+             view Arg from E to COLORS is sort S to U . endv
+             view Arg from E to COLORS is sort S to V . endv
+             view First from GET to USE is endv
+             view Second from GET to USE is endv",
+        );
+        let mut table = ViewDb::new();
+        table.insert(views[0].clone());
+        // Intern generated names first so only the changed import can cause a miss.
+        validate_view(&views[2], &db, &table, &mut i).unwrap();
+        let functions = Default::default();
+        let effects = Default::default();
+        let mut pass = ViewValidator::new(&db, &mut i, &functions, &effects);
+        validate_view_in_pass(&mut pass, &views[2], &table, Some(&views[3])).unwrap();
+        assert!(pass.previous.is_some());
+        let symbols = pass.interner.symbol_count();
+        table.insert(views[1].clone());
+        let err = validate_view_in_pass(&mut pass, &views[3], &table, None).unwrap_err();
+        assert_eq!(symbols, pass.interner.symbol_count());
+        assert_eq!(pass.hits, 0);
+        assert!(
+            err.contains("failed to find suitable operator get"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn identity_callbacks_and_faults_survive_repeated_validation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tnk_core::host::{
+            HostFunctionCatalog, ReducerFault, StrictCall, StrictOutcome, StrictReduceCtx,
+            StrictReducer, StrictReducerDescriptor,
+        };
+        struct Probe(Arc<AtomicUsize>, bool);
+        impl StrictReducer for Probe {
+            fn reduce<'ctx>(
+                &self,
+                _: &mut StrictReduceCtx<'ctx>,
+                _: StrictCall<'ctx>,
+            ) -> Result<StrictOutcome<'ctx>, ReducerFault> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                if self.1 {
+                    Err(ReducerFault::new("identity failure"))
+                } else {
+                    Ok(StrictOutcome::Decline)
+                }
+            }
+        }
+        let (db, views, mut i) = setup(
+            "fth E is sort S . endfth
+             fmod A is sort S .
+                op z : -> S [special (id-hook HostFunctionSymbol (probe.zero))] .
+                op _+_ : S S -> S [assoc comm id: z] .
+             endfm
+             view First from E to A is endv
+             view Second from E to A is endv
+             fmod B is sort S .
+                op z : -> S [special (id-hook HostFunctionSymbol (probe.zero))] .
+             endfm
+             view Third from E to B is endv
+             view Last from E to B is endv",
+        );
+        for fault in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let functions = HostFunctionCatalog::builder()
+                .register(
+                    "probe.zero",
+                    Probe(calls.clone(), fault),
+                    StrictReducerDescriptor::builder(0).build(),
+                )
+                .unwrap()
+                .build();
+            let effects = Default::default();
+            let mut pass = ViewValidator::new(&db, &mut i, &functions, &effects);
+            for (index, v) in views[..2].iter().enumerate() {
+                let result =
+                    validate_view_in_pass(&mut pass, v, &ViewDb::new(), views.get(index + 1));
+                if fault {
+                    let err = result.unwrap_err();
+                    assert!(err.contains("identity failure"), "{err}");
+                } else {
+                    result.unwrap();
+                }
+                assert_eq!(calls.load(Ordering::Relaxed), index + 1);
+                assert!(pass.previous.is_none());
+            }
+
+            // A bound reducer that never runs does not prevent reuse.
+            let table = ViewDb::new();
+            validate_view_in_pass(&mut pass, &views[2], &table, Some(&views[3])).unwrap();
+            validate_view_in_pass(&mut pass, &views[3], &table, None).unwrap();
+            assert_eq!(pass.hits, 1);
+            assert!(pass.previous.is_none());
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[test]
+    fn later_views_still_check_operator_profiles_and_redefinitions() {
+        let b = crate::load::load_program("fth E is sort S . op a : -> S . endfth").unwrap();
+        let good =
+            "fmod T is sorts U V . op a : -> U . endfm\nview A from E to T is sort S to U . endv\n";
+        let bad = "view B from E to T is sort S to V . endv\n";
+        let first = b
+            .compile_extension(&format!("{good}{bad}"), Some("T"))
+            .err()
+            .unwrap();
+        assert!(first.contains("view `B`"), "{first}");
+        let valid = good.replace("-> U", "-> V").replace("to U", "to V");
+        b.compile_extension(&format!("{valid}{bad}"), Some("T"))
+            .unwrap();
+        assert_eq!(
+            b.compile_extension(&format!("{good}{bad}"), Some("T"))
+                .err()
+                .unwrap(),
+            first
+        );
     }
 
     /// A well-formed view (`Elt` mapped to an existing target sort) validates.
