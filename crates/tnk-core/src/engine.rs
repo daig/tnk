@@ -38,7 +38,7 @@ use crate::symbol::{
 };
 use crate::term::{ConditionFragment, Equation, Membership, Subst, Term};
 use crate::theory::{LhsAutomaton, RewriteMatchContext, Subproblem};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -524,7 +524,7 @@ pub(crate) struct Signature {
     succ_zeros: HashMap<SymbolId, SymbolId>,
     /// Module-wide lower bound for substitution arrays: statement variables plus temporary
     /// construction and protected-variable slots.
-    minimum_substitution_size: usize,
+    minimum_substitution_size: OnceCell<usize>,
     /// Equation-derived symbolic collapse shapes used to approximate protected LHS abstraction
     /// variables. Retained so imported/replayed statement metadata remains module-global.
     collapse_patterns: Vec<CollapsePattern>,
@@ -1024,7 +1024,7 @@ impl Default for Signature {
             smt_info: SmtInfo::default(),
             var_symbols: HashMap::default(),
             succ_zeros: HashMap::default(),
-            minimum_substitution_size: 1,
+            minimum_substitution_size: OnceCell::new(),
             collapse_patterns: Vec::default(),
             substitution_layout_estimates: Vec::default(),
             host_functions: HostFunctionCatalog::default(),
@@ -1152,11 +1152,12 @@ impl Signature {
                 base: nr_vars as usize + construction,
                 abstraction_candidates,
             });
-        self.recompute_minimum_substitution_size();
+        // Later collapse patterns can change earlier estimates.
+        self.minimum_substitution_size.take();
     }
 
     /// Recursively retain each immediate non-variable alien beneath a non-free theory node.
-    /// [`recompute_minimum_substitution_size`](Self::recompute_minimum_substitution_size) decides
+    /// [`compute_minimum_substitution_size`](Self::compute_minimum_substitution_size) decides
     /// whether each candidate needs protection from equation-derived collapse shapes.
     fn collect_abstraction_candidates(&self, term: &Term, out: &mut Vec<LayoutAlien>) {
         match term {
@@ -1212,7 +1213,7 @@ impl Signature {
         }
     }
 
-    fn recompute_minimum_substitution_size(&mut self) {
+    fn compute_minimum_substitution_size(&self) -> usize {
         let estimated = self
             .substitution_layout_estimates
             .iter()
@@ -1231,7 +1232,7 @@ impl Signature {
             })
             .max()
             .unwrap_or(1);
-        self.minimum_substitution_size = estimated.max(1);
+        estimated.max(1)
     }
 
     fn constant_identity(&mut self, symbol: SymbolId) -> IdentityId {
@@ -6239,8 +6240,14 @@ impl Engine {
 
     /// Module-wide lower bound for substitution layouts. Narrowing places state variables at or
     /// above this index so statement construction/protected slots remain reserved.
+    ///
+    /// The first read after statement registration scans the entire signature. Forked runtimes
+    /// share the cached result.
     pub fn minimum_substitution_size(&self) -> usize {
-        self.sig.minimum_substitution_size
+        *self
+            .sig
+            .minimum_substitution_size
+            .get_or_init(|| self.sig.compute_minimum_substitution_size())
     }
 
     /// Shared access to the immutable signature half (sorts/symbols/equations). Used by the matcher
@@ -10021,6 +10028,61 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    #[test]
+    fn substitution_layout_matches_eager_scan_across_reads_and_forks() {
+        // Exercise every subset of intermediate reads, from a single batch to alternating
+        // writes and reads. Each fork drops before the next signature mutation.
+        for reads in 0..16 {
+            let check = |e: &Engine, step: usize, expected: usize| {
+                assert!(e.sig.minimum_substitution_size.get().is_none());
+                assert_eq!(e.sig.compute_minimum_substitution_size(), expected);
+                if step == 4 || reads & (1 << step) != 0 {
+                    let fork = e.fork_empty_runtime();
+                    assert_eq!(fork.minimum_substitution_size(), expected);
+                    assert_eq!(e.sig.minimum_substitution_size.get(), Some(&expected));
+                    assert_eq!(e.minimum_substitution_size(), expected);
+                }
+            };
+            let mut e = Engine::new();
+            let s = e.add_sort("S");
+            e.close_sorts();
+            let id = e.add_op("id", vec![], s);
+            let union = e.add_op_ac("union", vec![s, s], s, Some(id));
+            let f = e.add_op("f", vec![s], s);
+            let g = e.add_op("g", vec![s], s);
+            let h = e.add_op("h", vec![s], s);
+            let x = Term::var(0, s);
+            let y = Term::var(1, s);
+            let fx = Term::op(f, vec![x.clone()]);
+            let gx = Term::op(g, vec![x.clone()]);
+            check(&e, 0, 1);
+
+            let inner = Term::op(union, vec![fx.clone(), gx.clone(), y.clone()]);
+            e.add_rule(Term::op(h, vec![inner]), x.clone(), 2);
+            check(&e, 1, 2);
+
+            // The targeted and wildcard collapses each protect one more alien in the
+            // earlier rule. Neither equation alone needs more than two slots.
+            e.add_equation(Equation {
+                lhs: Term::op(union, vec![fx.clone(), x.clone()]),
+                rhs: fx.clone(),
+                nr_vars: 1,
+            });
+            check(&e, 2, 3);
+            e.add_variant_equation(gx.clone(), x.clone(), 1, vec![], false);
+            check(&e, 3, 4);
+
+            // Three variables plus two simultaneous condition construction slots.
+            e.add_conditional_membership(
+                Term::op(union, vec![x, y, Term::var(2, s)]),
+                s,
+                3,
+                vec![ConditionFragment::Equality { lhs: fx, rhs: gx }],
+            );
+            check(&e, 4, 5);
+        }
+    }
 
     /// `f(a, g(a))` over a single sort `Nat`, with `a` shared (a true DAG). Returns engine + root.
     fn fixture() -> (Engine, DagId, SortId) {
