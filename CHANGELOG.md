@@ -10,6 +10,12 @@ All notable user-visible changes are documented here. This project follows Seman
 
 - Added catalog-aware Session, frontend, module, reflection, and low-level Engine construction paths. Catalogs survive module sums, views, parameter instantiation, renaming, dependent rebuilds, and nested execution without process-global registration or live callback replacement.
 
+### Performance
+
+- The engine now computes the substitution size bound on the first read after statement registration. Forks share the result. The first read pays for a scan of the signature.
+- The Earley parser skips repeated predictions at the same token while charging the same parse effort.
+- Compiling an extension can reuse a validation target across adjacent views when the flattened module and interner are unchanged and the build invoked no strict reducer. Each view still undergoes validation.
+
 ### Correctness and hardening
 
 - Scoped callback DAG wrappers and callback-lifetime `HostSymbol` capabilities prevent raw engine-handle escape, captured or cross-engine callback construction, reentrant reduction, and unsafe collection. Host bindings are sealed before semantic execution; missing capabilities and incompatible eager schedules, overloads, sorts, theories, or supporting hooks reject module construction.
